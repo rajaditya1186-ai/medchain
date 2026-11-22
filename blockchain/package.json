@@ -1,0 +1,33 @@
+{
+  "name": "medchain-blockchain",
+  "version": "1.0.0",
+  "description": "MedChain Smart Contracts and Hardhat Test Suite (Phase 6 & 7)",
+  "main": "index.js",
+  "scripts": {
+    "test": "npx hardhat test",
+    "compile": "npx hardhat compile",
+    "node": "npx hardhat node",
+    "deploy:local": "npx hardhat run scripts/deploy.js --network localhost",
+    "deploy:sepolia": "npx hardhat run scripts/deploy.js --network sepolia",
+    "deploy:amoy": "npx hardhat run scripts/deploy.js --network amoy"
+  },
+  "keywords": [
+    "medchain",
+    "blockchain",
+    "solidity",
+    "hardhat",
+    "ehr"
+  ],
+  "author": "MedChain Team",
+  "license": "MIT",
+  "devDependencies": {
+    "@nomicfoundation/hardhat-toolbox": "^4.0.0",
+    "dotenv": "^16.4.5",
+    "hardhat": "^2.22.2"
+  },
+  "dependencies": {
+    "circomlib": "^2.0.5",
+    "circomlibjs": "^0.1.7",
+    "snarkjs": "^0.7.6"
+  }
+}

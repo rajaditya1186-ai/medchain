@@ -1,0 +1,15 @@
+Category,Benchmark,Payload_Size,Iterations,Latency_ms,Throughput_MBps,Gas_Used
+Cryptography,AES-256-GCM Encrypt,100 KiB,10,0.092,1063.68,N/A
+Cryptography,AES-256-GCM Decrypt,100 KiB,10,0.035,2765.68,N/A
+Cryptography,AES-256-GCM Encrypt,1 MiB,10,0.94,1063.28,N/A
+Cryptography,AES-256-GCM Decrypt,1 MiB,10,0.85,1176.1,N/A
+Cryptography,AES-256-GCM Encrypt,5 MiB,5,4.513,1107.94,N/A
+Cryptography,AES-256-GCM Decrypt,5 MiB,5,4.464,1120.11,N/A
+Cryptography,AES-256-GCM Encrypt,10 MiB,5,8.135,1229.24,N/A
+Cryptography,AES-256-GCM Decrypt,10 MiB,5,9.255,1080.56,N/A
+ZKP,Groth16 Merkle Prove,Depth-8 Tree (256 Leaves),3,3469.04,N/A,N/A
+ZKP,Groth16 Merkle Verify,Depth-8 Tree (256 Leaves),5,2472.38,N/A,N/A
+Blockchain,registerRecord,"bytes32 key, hash, owner",1,N/A,N/A,116006
+Blockchain,logGrant,"bytes32 key, doc, uint256 exp",1,N/A,N/A,29081
+Blockchain,logRevocation,"bytes32 key, doc",1,N/A,N/A,28581
+Blockchain,logEmergency,"bytes32 key, doc, nullifier, exp",1,N/A,N/A,29811
