@@ -1,12 +1,16 @@
 import json
 import os
 import hashlib
+import threading
 import time
 from typing import Dict, List, Optional, Any
 from web3 import Web3
 from hexbytes import HexBytes
 
 from app.config import settings
+from app.utils.logging_utils import get_logger
+
+logger = get_logger(__name__)
 
 MEDCHAIN_LEDGER_ABI = [
     {
@@ -130,6 +134,16 @@ MEDCHAIN_LEDGER_ABI = [
         "outputs": [{"internalType": "bool", "name": "", "type": "bool"}],
         "stateMutability": "view",
         "type": "function"
+    },
+    {
+        "inputs": [
+            {"internalType": "bytes32", "name": "", "type": "bytes32"},
+            {"internalType": "bytes32", "name": "", "type": "bytes32"}
+        ],
+        "name": "emergencyExpiries",
+        "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}],
+        "stateMutability": "view",
+        "type": "function"
     }
 ]
 
@@ -151,26 +165,35 @@ class BlockchainService:
         self.account = None
         self._last_connected_check: float = 0.0
         self._connected_cache: Optional[bool] = None
+        self._tx_lock = threading.Lock()
         self.init_web3()
 
     def init_web3(self):
         try:
-            provider_url = settings.WEB3_PROVIDER_URI or "http://127.0.0.1:8545"
-            self.w3 = Web3(Web3.HTTPProvider(provider_url, request_kwargs={"timeout": 1.5}))
+            provider_url = (settings.WEB3_PROVIDER_URI or "").strip()
+            if not provider_url:
+                self.w3 = None
+                self.contract = None
+                self.contract_address = None
+                return
+            self.w3 = Web3(Web3.HTTPProvider(provider_url, request_kwargs={"timeout": settings.WEB3_RPC_TIMEOUT_SECONDS}))
 
             if settings.RELAYER_PRIVATE_KEY:
                 try:
                     self.account = self.w3.eth.account.from_key(settings.RELAYER_PRIVATE_KEY)
-                except Exception:
+                except Exception as exc:
+                    logger.warning("Invalid relayer private key configuration: %s", exc)
                     self.account = None
 
             address = settings.LEDGER_CONTRACT_ADDRESS
             abi = MEDCHAIN_LEDGER_ABI
 
+            app_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            repo_root = os.path.dirname(os.path.dirname(app_dir))
             possible_metadata_paths = [
-                os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "blockchain", "contract_metadata.json"),
-                os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "blockchain", "deployments", "localhost.json"),
-                os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "blockchain", "artifacts", "contracts", "MedChainLedger.sol", "MedChainLedger.json")
+                os.path.join(app_dir, "blockchain", "contract_metadata.json"),
+                os.path.join(repo_root, "blockchain", "deployments", "localhost.json"),
+                os.path.join(repo_root, "blockchain", "artifacts", "contracts", "MedChainLedger.sol", "MedChainLedger.json")
             ]
 
             for path in possible_metadata_paths:
@@ -182,8 +205,8 @@ class BlockchainService:
                                 address = data.get("contractAddress")
                             if "abi" in data:
                                 abi = data["abi"]
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning("Failed reading contract metadata from %s: %s", path, exc)
                 if address:
                     break
 
@@ -193,7 +216,8 @@ class BlockchainService:
             else:
                 self.contract = None
                 self.contract_address = None
-        except Exception:
+        except Exception as exc:
+            logger.warning("Web3 initialization failed cleanly: %s", exc)
             self.w3 = None
             self.contract = None
             self.account = None
@@ -202,7 +226,7 @@ class BlockchainService:
         if not self.w3:
             return False
         now = time.time()
-        if self._connected_cache is not None and (now - self._last_connected_check) < 3.0:
+        if self._connected_cache is not None and (now - self._last_connected_check) < settings.WEB3_STATUS_CACHE_TTL_SECONDS:
             return self._connected_cache
         try:
             connected = bool(self.w3.is_connected())
@@ -219,40 +243,29 @@ class BlockchainService:
             return "not_configured"
         return "operational"
 
-    def register_record(
-        self,
-        record_id: str,
-        package_hash: str,
-        owner_id: str
-    ) -> Optional[Dict[str, Any]]:
-        if not self.is_connected() or not self.contract or not self.account:
+    def _send_relayer_tx(self, contract_fn, gas_limit: int) -> Optional[Dict[str, Any]]:
+        if not self.is_connected() or not self.contract or not self.account or not settings.RELAYER_PRIVATE_KEY:
             return None
-
         try:
-            record_key = hash_to_bytes32(record_id)
-            pkg_hash_bytes = hash_to_bytes32(package_hash)
-            owner_ref = hash_to_bytes32(owner_id)
+            with self._tx_lock:
+                nonce = self.w3.eth.get_transaction_count(self.account.address, "pending")
+                gas_price = self.w3.eth.gas_price
+                tx = contract_fn.build_transaction({
+                    "from": self.account.address,
+                    "nonce": nonce,
+                    "gas": gas_limit,
+                    "gasPrice": gas_price,
+                    "chainId": settings.BLOCKCHAIN_CHAIN_ID
+                })
+                signed_tx = self.w3.eth.account.sign_transaction(tx, private_key=settings.RELAYER_PRIVATE_KEY)
+                tx_hash = self.w3.eth.send_raw_transaction(signed_tx.raw_transaction)
 
-            nonce = self.w3.eth.get_transaction_count(self.account.address)
-            gas_price = self.w3.eth.gas_price
-
-            tx = self.contract.functions.registerRecord(
-                record_key,
-                pkg_hash_bytes,
-                owner_ref
-            ).build_transaction({
-                "from": self.account.address,
-                "nonce": nonce,
-                "gas": 300000,
-                "gasPrice": gas_price,
-                "chainId": settings.BLOCKCHAIN_CHAIN_ID
-            })
-
-            signed_tx = self.w3.eth.account.sign_transaction(tx, private_key=settings.RELAYER_PRIVATE_KEY)
-            tx_hash = self.w3.eth.send_raw_transaction(signed_tx.raw_transaction)
-            receipt = self.w3.eth.wait_for_transaction_receipt(tx_hash, timeout=6.0)
-
+            receipt = self.w3.eth.wait_for_transaction_receipt(
+                tx_hash,
+                timeout=settings.WEB3_RECEIPT_TIMEOUT_SECONDS
+            )
             if receipt.status != 1:
+                logger.warning("On-chain transaction reverted (status=%s)", receipt.status)
                 return None
 
             tx_hash_hex = tx_hash.hex()
@@ -260,17 +273,39 @@ class BlockchainService:
                 tx_hash_hex = "0x" + tx_hash_hex
 
             return {
-                "status": "confirmed",
                 "tx_hash": tx_hash_hex,
                 "block_number": receipt.blockNumber,
-                "record_key": "0x" + record_key.hex(),
-                "package_hash": "0x" + pkg_hash_bytes.hex(),
-                "owner_ref": "0x" + owner_ref.hex(),
-                "contract_address": self.contract_address,
                 "gas_used": receipt.gasUsed
             }
-        except Exception:
+        except Exception as exc:
+            logger.warning("On-chain transaction submission failed: %s", exc)
             return None
+
+    def register_record(
+        self,
+        record_id: str,
+        package_hash: str,
+        owner_id: str
+    ) -> Optional[Dict[str, Any]]:
+        record_key = hash_to_bytes32(record_id)
+        pkg_hash_bytes = hash_to_bytes32(package_hash)
+        owner_ref = hash_to_bytes32(owner_id)
+        receipt = self._send_relayer_tx(
+            self.contract.functions.registerRecord(record_key, pkg_hash_bytes, owner_ref) if self.contract else None,
+            settings.WEB3_GAS_REGISTER_RECORD
+        ) if self.contract else None
+        if not receipt:
+            return None
+        return {
+            "status": "confirmed",
+            "tx_hash": receipt["tx_hash"],
+            "block_number": receipt["block_number"],
+            "record_key": "0x" + record_key.hex(),
+            "package_hash": "0x" + pkg_hash_bytes.hex(),
+            "owner_ref": "0x" + owner_ref.hex(),
+            "contract_address": self.contract_address,
+            "gas_used": receipt["gas_used"]
+        }
 
     def log_grant(
         self,
@@ -278,96 +313,47 @@ class BlockchainService:
         doctor_id: str,
         expires_at: int
     ) -> Optional[Dict[str, Any]]:
-        if not self.is_connected() or not self.contract or not self.account:
+        if not self.contract:
             return None
-
-        try:
-            record_key = hash_to_bytes32(record_id)
-            doctor_ref = hash_to_bytes32(doctor_id)
-
-            nonce = self.w3.eth.get_transaction_count(self.account.address)
-            gas_price = self.w3.eth.gas_price
-
-            tx = self.contract.functions.logGrant(
-                record_key,
-                doctor_ref,
-                int(expires_at)
-            ).build_transaction({
-                "from": self.account.address,
-                "nonce": nonce,
-                "gas": 200000,
-                "gasPrice": gas_price,
-                "chainId": settings.BLOCKCHAIN_CHAIN_ID
-            })
-
-            signed_tx = self.w3.eth.account.sign_transaction(tx, private_key=settings.RELAYER_PRIVATE_KEY)
-            tx_hash = self.w3.eth.send_raw_transaction(signed_tx.raw_transaction)
-            receipt = self.w3.eth.wait_for_transaction_receipt(tx_hash, timeout=6.0)
-
-            if receipt.status != 1:
-                return None
-
-            tx_hash_hex = tx_hash.hex()
-            if not tx_hash_hex.startswith("0x"):
-                tx_hash_hex = "0x" + tx_hash_hex
-
-            return {
-                "status": "confirmed",
-                "tx_hash": tx_hash_hex,
-                "block_number": receipt.blockNumber,
-                "record_key": "0x" + record_key.hex(),
-                "doctor_ref": "0x" + doctor_ref.hex(),
-                "expires_at": int(expires_at)
-            }
-        except Exception:
+        record_key = hash_to_bytes32(record_id)
+        doctor_ref = hash_to_bytes32(doctor_id)
+        receipt = self._send_relayer_tx(
+            self.contract.functions.logGrant(record_key, doctor_ref, int(expires_at)),
+            settings.WEB3_GAS_GRANT_ACCESS
+        )
+        if not receipt:
             return None
+        return {
+            "status": "confirmed",
+            "tx_hash": receipt["tx_hash"],
+            "block_number": receipt["block_number"],
+            "record_key": "0x" + record_key.hex(),
+            "doctor_ref": "0x" + doctor_ref.hex(),
+            "expires_at": int(expires_at)
+        }
 
     def log_revocation(
         self,
         record_id: str,
         doctor_id: str
     ) -> Optional[Dict[str, Any]]:
-        if not self.is_connected() or not self.contract or not self.account:
+        if not self.contract:
             return None
-
-        try:
-            record_key = hash_to_bytes32(record_id)
-            doctor_ref = hash_to_bytes32(doctor_id)
-
-            nonce = self.w3.eth.get_transaction_count(self.account.address)
-            gas_price = self.w3.eth.gas_price
-
-            tx = self.contract.functions.logRevocation(
-                record_key,
-                doctor_ref
-            ).build_transaction({
-                "from": self.account.address,
-                "nonce": nonce,
-                "gas": 150000,
-                "gasPrice": gas_price,
-                "chainId": settings.BLOCKCHAIN_CHAIN_ID
-            })
-
-            signed_tx = self.w3.eth.account.sign_transaction(tx, private_key=settings.RELAYER_PRIVATE_KEY)
-            tx_hash = self.w3.eth.send_raw_transaction(signed_tx.raw_transaction)
-            receipt = self.w3.eth.wait_for_transaction_receipt(tx_hash, timeout=6.0)
-
-            if receipt.status != 1:
-                return None
-
-            tx_hash_hex = tx_hash.hex()
-            if not tx_hash_hex.startswith("0x"):
-                tx_hash_hex = "0x" + tx_hash_hex
-
-            return {
-                "status": "confirmed",
-                "tx_hash": tx_hash_hex,
-                "block_number": receipt.blockNumber,
-                "record_key": "0x" + record_key.hex(),
-                "doctor_ref": "0x" + doctor_ref.hex()
-            }
-        except Exception:
+        record_key = hash_to_bytes32(record_id)
+        doctor_ref = hash_to_bytes32(doctor_id)
+        receipt = self._send_relayer_tx(
+            self.contract.functions.logRevocation(record_key, doctor_ref),
+            settings.WEB3_GAS_REVOKE_ACCESS
+        )
+        if not receipt:
             return None
+        return {
+            "status": "confirmed",
+            "tx_hash": receipt["tx_hash"],
+            "block_number": receipt["block_number"],
+            "record_key": "0x" + record_key.hex(),
+            "doctor_ref": "0x" + doctor_ref.hex()
+        }
 
     def log_emergency(
         self,
@@ -376,52 +362,26 @@ class BlockchainService:
         nullifier_str: str,
         expires_at: int
     ) -> Optional[Dict[str, Any]]:
-        if not self.is_connected() or not self.contract or not self.account:
+        if not self.contract:
             return None
-
-        try:
-            record_key = hash_to_bytes32(record_id)
-            doctor_ref = hash_to_bytes32(doctor_id)
-            nullifier_hash = hash_to_bytes32(nullifier_str)
-
-            nonce = self.w3.eth.get_transaction_count(self.account.address)
-            gas_price = self.w3.eth.gas_price
-
-            tx = self.contract.functions.logEmergency(
-                record_key,
-                doctor_ref,
-                nullifier_hash,
-                int(expires_at)
-            ).build_transaction({
-                "from": self.account.address,
-                "nonce": nonce,
-                "gas": 250000,
-                "gasPrice": gas_price,
-                "chainId": settings.BLOCKCHAIN_CHAIN_ID
-            })
-
-            signed_tx = self.w3.eth.account.sign_transaction(tx, private_key=settings.RELAYER_PRIVATE_KEY)
-            tx_hash = self.w3.eth.send_raw_transaction(signed_tx.raw_transaction)
-            receipt = self.w3.eth.wait_for_transaction_receipt(tx_hash, timeout=6.0)
-
-            if receipt.status != 1:
-                return None
-
-            tx_hash_hex = tx_hash.hex()
-            if not tx_hash_hex.startswith("0x"):
-                tx_hash_hex = "0x" + tx_hash_hex
-
-            return {
-                "status": "confirmed",
-                "tx_hash": tx_hash_hex,
-                "block_number": receipt.blockNumber,
-                "record_key": "0x" + record_key.hex(),
-                "doctor_ref": "0x" + doctor_ref.hex(),
-                "nullifier_hash": "0x" + nullifier_hash.hex(),
-                "expires_at": int(expires_at)
-            }
-        except Exception:
+        record_key = hash_to_bytes32(record_id)
+        doctor_ref = hash_to_bytes32(doctor_id)
+        nullifier_hash = hash_to_bytes32(nullifier_str)
+        receipt = self._send_relayer_tx(
+            self.contract.functions.logEmergency(record_key, doctor_ref, nullifier_hash, int(expires_at)),
+            settings.WEB3_GAS_EMERGENCY_ACCESS
+        )
+        if not receipt:
             return None
+        return {
+            "status": "confirmed",
+            "tx_hash": receipt["tx_hash"],
+            "block_number": receipt["block_number"],
+            "record_key": "0x" + record_key.hex(),
+            "doctor_ref": "0x" + doctor_ref.hex(),
+            "nullifier_hash": "0x" + nullifier_hash.hex(),
+            "expires_at": int(expires_at)
+        }
 
     def get_record(self, record_id: str) -> Optional[Dict[str, Any]]:
         if not self.is_connected() or not self.contract:
@@ -480,10 +440,25 @@ class BlockchainService:
         events: List[Dict[str, Any]] = []
 
         if on_chain_exists:
+            reg_tx_hash = record_doc.get("blockchain_tx_hash")
+            reg_block_number = None
+            try:
+                if self.is_connected() and self.contract:
+                    reg_filter = self.contract.events.RecordRegistered.create_filter(
+                        from_block=0,
+                        argument_filters={"recordKey": record_key}
+                    )
+                    reg_entries = reg_filter.get_all_entries()
+                    if reg_entries:
+                        raw_tx_hex = HexBytes(reg_entries[0].transactionHash).hex()
+                        reg_tx_hash = raw_tx_hex if raw_tx_hex.startswith("0x") else f"0x{raw_tx_hex}"
+                        reg_block_number = reg_entries[0].blockNumber
+            except Exception:
+                pass
             reg_event = {
                 "event_type": "RecordRegistered",
-                "tx_hash": record_doc.get("blockchain_tx_hash"),
-                "block_number": None,
+                "tx_hash": reg_tx_hash,
+                "block_number": reg_block_number,
                 "timestamp": registered_at,
                 "iso_timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(registered_at)) if registered_at else None,
                 "record_key": record_key_hex,

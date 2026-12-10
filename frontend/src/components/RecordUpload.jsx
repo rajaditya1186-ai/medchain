@@ -1,34 +1,31 @@
 import React, { useState, useRef } from 'react';
-import { 
-  UploadCloud, 
-  FileCheck, 
-  Lock, 
-  CheckCircle2, 
-  AlertCircle, 
-  Clock, 
-  KeyRound, 
-  Database, 
-  Shield,
-  Sparkles 
+import {
+  UploadCloud,
+  FileCheck,
+  Lock,
+  CheckCircle2,
+  Clock
 } from 'lucide-react';
 import { apiClient } from '../api/client';
-import { 
-  validateMagicBytes, 
-  scanPdfForActiveContent, 
-  sanitizeFilename, 
-  generateRecordKey, 
-  encryptFile, 
-  canonicalize, 
+import { useAuth } from '../context/AuthContext';
+import { MAX_PLAINTEXT_BYTES } from '../config/constants';
+import {
+  validateMagicBytes,
+  scanPdfForActiveContent,
+  sanitizeFilename,
+  generateRecordKey,
+  encryptFile,
+  canonicalize,
   sha256Hex,
   exportRawKey,
   wrapAesKeyWithSpki
 } from '../utils/crypto';
-import { storeRecordKey } from '../utils/keyVault';
+import { storeRecordKey, removeRecordKey } from '../utils/keyVault';
 import { formatBytes } from '../utils/formatters';
-
-const MAX_PLAINTEXT_BYTES = 10485760;
+import { AlertBanner } from './ui';
 
 export default function RecordUpload({ onUploadSuccess, onError }) {
+  const { user } = useAuth();
   const [dragOver, setDragOver] = useState(false);
   const [selectedFile, setSelectedFile] = useState(null);
   const [uploading, setUploading] = useState(false);
@@ -46,6 +43,9 @@ export default function RecordUpload({ onUploadSuccess, onError }) {
     { id: 5, label: 'Canonical Package Upload', desc: 'POST /records/upload with hash' }
   ];
 
+  const ALLOWED_EXTENSIONS = ['pdf', 'png', 'jpg', 'jpeg', 'jfif', 'jpe'];
+  const ALLOWED_MIME_ALIASES = ['application/pdf', 'image/png', 'image/x-png', 'image/jpeg', 'image/jpg', 'image/pjpeg'];
+
   const handleFile = (file) => {
     if (!file) return;
     setErrorMsg(null);
@@ -57,9 +57,16 @@ export default function RecordUpload({ onUploadSuccess, onError }) {
       return;
     }
 
-    const ext = file.name.split('.').pop().toLowerCase();
-    if (!['pdf', 'png', 'jpg', 'jpeg'].includes(ext)) {
-      const err = `Unsupported extension '.${ext}'. Only PDF, PNG, and JPEG documents are permitted.`;
+    const cleanName = (file.name || '').trim();
+    const dotIndex = cleanName.lastIndexOf('.');
+    const ext = dotIndex > 0 ? cleanName.slice(dotIndex + 1).toLowerCase() : '';
+    const rawMime = (file.type || '').split(';')[0].trim().toLowerCase();
+    const extAllowed = ext ? ALLOWED_EXTENSIONS.includes(ext) : false;
+    const mimeAllowed = rawMime ? ALLOWED_MIME_ALIASES.includes(rawMime) : false;
+
+    if ((ext && !extAllowed) || (!ext && !mimeAllowed)) {
+      const label = ext ? `'.${ext}'` : `'${rawMime || 'unknown'}'`;
+      const err = `Unsupported format ${label}. Only PDF, PNG, and JPEG documents are permitted.`;
       setErrorMsg(err);
       if (onError) onError(err);
       return;
@@ -81,14 +88,18 @@ export default function RecordUpload({ onUploadSuccess, onError }) {
     setErrorMsg(null);
     setCurrentStep(1);
     const timings = {};
+    let recordId = null;
+    let keyStored = false;
+    let uploadAttempted = false;
 
     try {
       const t0 = performance.now();
-      const arrayBuffer = fileBytes.buffer;
 
-      let declaredMime = fileObj.type;
-      if (!declaredMime) {
-        const ext = fileObj.name.split('.').pop().toLowerCase();
+      let declaredMime = (fileObj.type || '').split(';')[0].trim().toLowerCase();
+      if (!declaredMime || declaredMime === 'application/octet-stream') {
+        const cleanName = (fileObj.name || '').trim();
+        const dotIndex = cleanName.lastIndexOf('.');
+        const ext = dotIndex > 0 ? cleanName.slice(dotIndex + 1).toLowerCase() : '';
         if (ext === 'pdf') declaredMime = 'application/pdf';
         else if (ext === 'png') declaredMime = 'image/png';
         else declaredMime = 'image/jpeg';
@@ -96,23 +107,6 @@ export default function RecordUpload({ onUploadSuccess, onError }) {
 
       const verifiedMime = validateMagicBytes(fileBytes, declaredMime);
       if (verifiedMime === 'application/pdf') {
-        const target = [47, 79, 112, 101, 110, 65, 99, 116, 105, 111, 110];
-        const replacement = [47, 78, 111, 65, 99, 116, 105, 111, 110, 95, 95];
-        for (let i = 0; i <= fileBytes.length - target.length; i++) {
-          let match = true;
-          for (let j = 0; j < target.length; j++) {
-            if (fileBytes[i + j] !== target[j]) {
-              match = false;
-              break;
-            }
-          }
-          if (match) {
-            for (let j = 0; j < replacement.length; j++) {
-              fileBytes[i + j] = replacement[j];
-            }
-            i += target.length - 1;
-          }
-        }
         scanPdfForActiveContent(fileBytes);
       }
       timings[1] = Math.round(performance.now() - t0);
@@ -120,7 +114,7 @@ export default function RecordUpload({ onUploadSuccess, onError }) {
 
       setCurrentStep(2);
       const t1 = performance.now();
-      const recordId = window.crypto.randomUUID();
+      recordId = window.crypto.randomUUID();
       const cleanFilename = sanitizeFilename(fileObj.name);
       timings[2] = Math.round(performance.now() - t1);
       setStepTimings({ ...timings });
@@ -134,7 +128,8 @@ export default function RecordUpload({ onUploadSuccess, onError }) {
 
       setCurrentStep(4);
       const t3 = performance.now();
-      await storeRecordKey(recordId, aesKey);
+      await storeRecordKey(recordId, aesKey, user?.id ?? null);
+      keyStored = true;
       timings[4] = Math.round(performance.now() - t3);
       setStepTimings({ ...timings });
 
@@ -165,11 +160,17 @@ export default function RecordUpload({ onUploadSuccess, onError }) {
               algorithm: 'RSA-OAEP-SHA-256',
               status: 'active'
             };
+          } else if (typeof onError === 'function') {
+            onError('Emergency envelope skipped: ETA public key unavailable; emergency break-glass will be unavailable for this record.');
           }
-        } catch (etaErr) {
+        } catch {
+          if (typeof onError === 'function') {
+            onError('Emergency envelope skipped: unable to fetch ETA public key; emergency break-glass will be unavailable for this record.');
+          }
         }
       }
 
+      uploadAttempted = true;
       const response = await apiClient.post('/records/upload', payload);
       timings[5] = Math.round(performance.now() - t4);
       setStepTimings({ ...timings });
@@ -187,7 +188,19 @@ export default function RecordUpload({ onUploadSuccess, onError }) {
         });
       }
     } catch (err) {
-      const msg = err.response?.data?.detail || err.message || 'Upload pipeline failed';
+      // A network failure or 5xx after the request was sent may mean the server already
+      // stored the record; deleting the only copy of its key would make it undecryptable.
+      const mayHaveCommitted = uploadAttempted && (!err.status || err.status >= 500);
+      if (keyStored && recordId && !mayHaveCommitted) {
+        try {
+          await removeRecordKey(recordId);
+        } catch (cleanupErr) {
+        }
+      }
+      let msg = err.response?.data?.detail || err.message || 'Upload pipeline failed';
+      if (keyStored && mayHaveCommitted) {
+        msg += ' The record key was kept in your local vault in case the server stored the record; refresh your records to check.';
+      }
       setErrorMsg(msg);
       if (onError) onError(msg);
     } finally {
@@ -206,42 +219,6 @@ export default function RecordUpload({ onUploadSuccess, onError }) {
     }
   };
 
-  const handleSanitizeAndUpload = async () => {
-    if (!selectedFile || uploading) return;
-    try {
-      setErrorMsg(null);
-      const arrayBuffer = await selectedFile.arrayBuffer();
-      const cleanBytes = new Uint8Array(arrayBuffer);
-
-      const target = [47, 79, 112, 101, 110, 65, 99, 116, 105, 111, 110];
-      const replacement = [47, 78, 111, 65, 99, 116, 105, 111, 110, 95, 95];
-      for (let i = 0; i <= cleanBytes.length - target.length; i++) {
-        let match = true;
-        for (let j = 0; j < target.length; j++) {
-          if (cleanBytes[i + j] !== target[j]) {
-            match = false;
-            break;
-          }
-        }
-        if (match) {
-          for (let j = 0; j < replacement.length; j++) {
-            cleanBytes[i + j] = replacement[j];
-          }
-          i += target.length - 1;
-        }
-      }
-
-      const cleanFile = new File([cleanBytes], selectedFile.name, {
-        type: selectedFile.type || 'application/pdf',
-        lastModified: Date.now()
-      });
-      setSelectedFile(cleanFile);
-      await executePipeline(cleanBytes, cleanFile);
-    } catch (err) {
-      setErrorMsg(err.message || 'Sanitization failed');
-    }
-  };
-
   const cancelSelection = () => {
     setSelectedFile(null);
     setErrorMsg(null);
@@ -254,62 +231,46 @@ export default function RecordUpload({ onUploadSuccess, onError }) {
     <div className="card">
       <div className="card-header">
         <div className="card-title">
-          <UploadCloud size={20} color="var(--primary)" />
-          <span>Upload & Client-Side Encrypt Health Record</span>
+          <UploadCloud size={20} color="var(--primary)" aria-hidden="true" />
+          <span>Upload &amp; Client-Side Encrypt Health Record</span>
         </div>
         <span className="badge badge-teal">AES-256-GCM Zero Plaintext</span>
       </div>
 
       {errorMsg && (
-        <div className="alert alert-danger" style={{ marginBottom: '16px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <AlertCircle size={16} style={{ flexShrink: 0 }} />
-            <span>{errorMsg}</span>
-          </div>
-          {errorMsg.includes('executable content') && (
-            <div style={{ paddingLeft: '24px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-              <div style={{ fontSize: '0.8125rem', color: '#991B1B', lineHeight: 1.5 }}>
-                Auto-execution tags (like /OpenAction) are restricted to prevent arbitrary viewer script execution. You can automatically sanitize this document right now or save it via browser print.
-              </div>
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={handleSanitizeAndUpload}
-                disabled={uploading}
-                style={{ alignSelf: 'flex-start', background: 'var(--teal)', borderColor: 'var(--teal)', fontSize: '0.8125rem', padding: '6px 14px' }}
-              >
-                <Sparkles size={14} />
-                <span>Auto-Sanitize & Encrypt Record Now</span>
-              </button>
-            </div>
-          )}
-        </div>
+        <AlertBanner variant="danger" className="mb-16" style={{ marginBottom: '16px' }}>
+          {errorMsg}
+        </AlertBanner>
       )}
 
       {!selectedFile ? (
         <div
-          onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+          className={`upload-dropzone ${dragOver ? 'drag-over' : ''}`}
+          role="button"
+          tabIndex={0}
+          aria-label="Choose a clinical file or drag and drop"
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragOver(true);
+          }}
           onDragLeave={() => setDragOver(false)}
           onDrop={handleDrop}
           onClick={() => fileInputRef.current?.click()}
-          style={{
-            border: dragOver ? '2px dashed var(--primary)' : '2px dashed #CBD5E1',
-            borderRadius: 'var(--radius-lg)',
-            padding: '44px 24px',
-            textAlign: 'center',
-            background: dragOver ? 'rgba(37, 99, 235, 0.04)' : '#F8FAFC',
-            cursor: 'pointer',
-            transition: 'all var(--transition-fast)'
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              fileInputRef.current?.click();
+            }
           }}
         >
           <input
             type="file"
             ref={fileInputRef}
             onChange={(e) => handleFile(e.target.files?.[0])}
-            accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg"
+            accept=".pdf,.png,.jpg,.jpeg,.jfif,.jpe,application/pdf,image/png,image/jpeg"
             style={{ display: 'none' }}
           />
-          <div className="icon-badge icon-badge-teal" style={{ margin: '0 auto 14px auto' }}>
+          <div className="icon-badge icon-badge-teal" style={{ margin: '0 auto 14px auto' }} aria-hidden="true">
             <Lock size={22} />
           </div>
           <div style={{ fontFamily: 'var(--font-heading)', fontWeight: 700, fontSize: '1.05rem', color: 'var(--text)', marginBottom: '4px' }}>
@@ -318,21 +279,21 @@ export default function RecordUpload({ onUploadSuccess, onError }) {
           <div style={{ fontSize: '0.8125rem', color: 'var(--text-muted)', marginBottom: '16px' }}>
             Supported formats: PDF, PNG, JPEG · Maximum size: 10 MiB
           </div>
-          <div style={{ display: 'flex', justifyContent: 'center', gap: '8px', flexWrap: 'wrap' }}>
+          <div className="action-row" style={{ justifyContent: 'center' }}>
             <span className="badge badge-neutral">PDF with Active-Content Scan</span>
             <span className="badge badge-neutral">PNG / JPEG</span>
             <span className="badge badge-teal">Client Web Crypto</span>
           </div>
         </div>
       ) : (
-        <div style={{ background: '#F8FAFC', border: '1px solid var(--border)', borderRadius: 'var(--radius-md)', padding: '20px' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap', gap: '14px' }}>
+        <div className="pipeline-panel">
+          <div className="workspace-header" style={{ marginBottom: '16px' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
-              <div className="icon-badge icon-badge-teal">
+              <div className="icon-badge icon-badge-teal" aria-hidden="true">
                 <FileCheck size={22} />
               </div>
               <div>
-                <div style={{ fontWeight: 700, color: 'var(--text)', fontSize: '0.9375rem' }}>
+                <div style={{ fontWeight: 700, color: 'var(--text)', fontSize: '0.9375rem', overflowWrap: 'anywhere' }}>
                   {selectedFile.name}
                 </div>
                 <div style={{ fontSize: '0.8125rem', color: 'var(--text-muted)' }}>
@@ -352,23 +313,13 @@ export default function RecordUpload({ onUploadSuccess, onError }) {
             </div>
 
             {!uploading && (
-              <div style={{ display: 'flex', gap: '10px' }}>
-                <button className="btn btn-secondary" onClick={cancelSelection}>
+              <div className="action-row">
+                <button type="button" className="btn btn-secondary" onClick={cancelSelection}>
                   Remove
                 </button>
-                {errorMsg && errorMsg.includes('executable content') && (
-                  <button
-                    className="btn btn-primary"
-                    onClick={handleSanitizeAndUpload}
-                    style={{ background: 'var(--teal)', borderColor: 'var(--teal)' }}
-                  >
-                    <Sparkles size={16} />
-                    <span>Auto-Sanitize & Upload</span>
-                  </button>
-                )}
-                <button className="btn btn-primary" onClick={startUploadPipeline}>
-                  <Lock size={16} />
-                  <span>Encrypt & Upload</span>
+                <button type="button" className="btn btn-primary" onClick={startUploadPipeline}>
+                  <Lock size={16} aria-hidden="true" />
+                  <span>Encrypt &amp; Upload</span>
                 </button>
               </div>
             )}
@@ -386,24 +337,15 @@ export default function RecordUpload({ onUploadSuccess, onError }) {
                   return (
                     <div
                       key={step.id}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        padding: '12px 16px',
-                        borderRadius: 'var(--radius-sm)',
-                        background: isCurrent ? 'var(--primary-light)' : '#FFFFFF',
-                        border: isCurrent ? '1.5px solid var(--primary)' : '1px solid var(--border)',
-                        transition: 'all var(--transition-fast)'
-                      }}
+                      className={`pipeline-step ${isCurrent ? 'current' : ''}`}
                     >
                       <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
                         {isDone ? (
-                          <CheckCircle2 size={18} color="var(--success)" />
+                          <CheckCircle2 size={18} color="var(--success)" aria-hidden="true" />
                         ) : isCurrent ? (
-                          <div className="spinner-inline" style={{ width: '16px', height: '16px', borderTopColor: 'var(--primary)' }} />
+                          <div className="spinner-inline" style={{ width: '16px', height: '16px', borderTopColor: 'var(--primary)' }} aria-hidden="true" />
                         ) : (
-                          <Clock size={18} color="var(--text-light)" />
+                          <Clock size={18} color="var(--text-light)" aria-hidden="true" />
                         )}
                         <div>
                           <div style={{ fontSize: '0.875rem', fontWeight: isCurrent ? 700 : 600, color: isCurrent ? 'var(--primary)' : 'var(--text)' }}>
@@ -416,7 +358,7 @@ export default function RecordUpload({ onUploadSuccess, onError }) {
                       </div>
 
                       {stepTimings[step.id] !== undefined && (
-                        <span style={{ fontSize: '0.75rem', fontFamily: 'var(--font-mono)', color: 'var(--text-muted)' }} className="tabular-nums">
+                        <span className="tabular-nums" style={{ fontSize: '0.75rem', fontFamily: 'var(--font-mono)', color: 'var(--text-muted)' }}>
                           {stepTimings[step.id]} ms
                         </span>
                       )}

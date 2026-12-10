@@ -158,6 +158,30 @@ describe("MedChainLedger Smart Contract (Phase 6 Architecture §16)", function (
       await time.increaseTo(expiresAt + 1);
       expect(await ledger.isAccessActive(sampleRecordKey, sampleDoctorRef)).to.be.false;
     });
+
+    it("Should preserve normal grant expiry when a shorter emergency grant is logged and reject zero doctorRef", async function () {
+      const latestTime = await time.latest();
+      const longGrantExpiry = latestTime + 86400;
+      const shortEmergencyExpiry = latestTime + 3600;
+
+      await ledger.connect(relayer).logGrant(sampleRecordKey, sampleDoctorRef, longGrantExpiry);
+      await ledger.connect(relayer).logEmergency(sampleRecordKey, sampleDoctorRef, sampleNullifierHash, shortEmergencyExpiry);
+
+      await time.increaseTo(shortEmergencyExpiry + 1);
+      expect(await ledger.isAccessActive(sampleRecordKey, sampleDoctorRef)).to.be.true;
+
+      await expect(
+        ledger.connect(relayer).logGrant(sampleRecordKey, ethers.ZeroHash, longGrantExpiry)
+      ).to.be.revertedWith("MedChain: Invalid doctor ref");
+
+      await expect(
+        ledger.connect(relayer).logRevocation(sampleRecordKey, ethers.ZeroHash)
+      ).to.be.revertedWith("MedChain: Invalid doctor ref");
+
+      await expect(
+        ledger.connect(relayer).logEmergency(sampleRecordKey, ethers.ZeroHash, sampleNullifierHash, shortEmergencyExpiry)
+      ).to.be.revertedWith("MedChain: Invalid doctor ref");
+    });
   });
 
   describe("3. Emergency Break-Glass Ledger Event (Phase 9 Bridge)", function () {

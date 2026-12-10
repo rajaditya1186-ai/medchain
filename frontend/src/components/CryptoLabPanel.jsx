@@ -1,36 +1,33 @@
 import React, { useState } from 'react';
-import { 
-  ShieldCheck, 
-  Play, 
-  CheckCircle2, 
-  XCircle, 
-  Clock, 
-  Lock, 
-  KeyRound, 
-  FileCheck, 
-  Cpu, 
-  AlertTriangle 
+import {
+  ShieldCheck,
+  Play,
+  Clock,
+  Cpu
 } from 'lucide-react';
-import { 
-  generateRecordKey, 
-  exportRawKey, 
-  importRawKey, 
-  encryptFile, 
-  decryptPackage, 
-  canonicalize, 
-  sha256Hex, 
-  generateRsaKeyPair, 
-  rsaOaepWrap, 
-  rsaOaepUnwrap, 
-  computeShannonEntropy, 
-  validateMagicBytes, 
+import {
+  generateRecordKey,
+  exportRawKey,
+  importRawKey,
+  encryptFile,
+  decryptPackage,
+  canonicalize,
+  sha256Hex,
+  generateRsaKeyPair,
+  rsaOaepWrap,
+  rsaOaepUnwrap,
+  computeShannonEntropy,
+  validateMagicBytes,
   scanPdfForActiveContent,
   base64ToUint8Array,
   uint8ArrayToBase64
 } from '../utils/crypto';
 import { exportVaultBackup, restoreVaultBackup } from '../utils/vaultBackup';
+import { useAuth } from '../context/AuthContext';
+import { AlertBanner, EmptyState } from './ui';
 
 export default function CryptoLabPanel() {
+  const { user } = useAuth();
   const [running, setRunning] = useState(false);
   const [testResults, setTestResults] = useState([]);
   const [summary, setSummary] = useState(null);
@@ -240,21 +237,21 @@ export default function CryptoLabPanel() {
         title: 'PBKDF2 (310k Iters) Vault Export & Passphrase Rejection',
         description: 'Export encrypted vault backup with PBKDF2 + AES-GCM; verify wrong passphrase fails',
         action: async () => {
-          const passphrase = 'CorrectVaultPassphrase#2026';
-          const wrongPassphrase = 'WrongVaultPassphrase#9999';
+          const passphrase = `lab-${crypto.randomUUID()}`;
+          const wrongPassphrase = `bad-${crypto.randomUUID()}`;
 
-          const backupPkg = await exportVaultBackup(passphrase);
+          const backupPkg = await exportVaultBackup(passphrase, { ownerId: user?.id ?? null });
           if (backupPkg.kdf !== 'PBKDF2-SHA-256') throw new Error('Incorrect KDF scheme');
           if (backupPkg.iterations !== 310000) throw new Error('Incorrect PBKDF2 iterations');
 
           try {
-            await restoreVaultBackup(backupPkg, wrongPassphrase);
+            await restoreVaultBackup(backupPkg, wrongPassphrase, { ownerId: user?.id ?? null });
             throw new Error('Restore succeeded with wrong passphrase');
           } catch (err) {
             if (err.name !== 'OperationError') throw err;
           }
 
-          const restored = await restoreVaultBackup(backupPkg, passphrase);
+          const restored = await restoreVaultBackup(backupPkg, passphrase, { ownerId: user?.id ?? null });
           return `PBKDF2-SHA-256 (310k) vault roundtrip verified (${restored.restoredCount} keys)`;
         }
       }
@@ -299,131 +296,94 @@ export default function CryptoLabPanel() {
 
   return (
     <div className="card">
-      <div className="card-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+      <div className="card-header">
         <div className="card-title">
-          <ShieldCheck size={20} color="var(--primary)" />
-          <span>Cryptographic Lab & In-Browser Self-Tests</span>
+          <ShieldCheck size={20} color="var(--primary)" aria-hidden="true" />
+          <span>Cryptographic Lab &amp; In-Browser Self-Tests</span>
         </div>
         <button
+          type="button"
           className="btn btn-primary"
           onClick={runAllTests}
           disabled={running}
           aria-busy={running}
         >
-          <Play size={16} />
+          <Play size={16} aria-hidden="true" />
           <span>{running ? 'Executing Self-Tests...' : 'Run All 12 Self-Tests'}</span>
         </button>
       </div>
 
-      <div style={{ color: 'var(--text-muted)', fontSize: '0.875rem', lineHeight: 1.5, marginBottom: '20px' }}>
-        Run comprehensive client-side cryptographic verification routines directly inside this browser's Web Crypto engine. Tests include AES-256-GCM authenticated encryption, AAD binding, IV uniqueness, RSA-OAEP wrapping, PBKDF2 vault backup (310,000 iterations), and active content threat scans.
-      </div>
+      <p style={{ color: 'var(--text-muted)', fontSize: '0.875rem', lineHeight: 1.5, margin: '0 0 20px 0' }}>
+        Run comprehensive client-side cryptographic verification routines directly inside this browser&apos;s Web Crypto engine. Tests include AES-256-GCM authenticated encryption, AAD binding, IV uniqueness, RSA-OAEP wrapping, PBKDF2 vault backup (310,000 iterations), and active content threat scans.
+      </p>
 
       {summary && (
-        <div style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          padding: '14px 18px',
-          borderRadius: '10px',
-          background: summary.failed === 0 ? 'rgba(22, 163, 74, 0.08)' : 'rgba(220, 38, 38, 0.08)',
-          border: `1px solid ${summary.failed === 0 ? 'rgba(22, 163, 74, 0.2)' : 'rgba(220, 38, 38, 0.2)'}`,
-          marginBottom: '20px'
-        }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            {summary.failed === 0 ? (
-              <CheckCircle2 size={22} color="var(--success)" />
-            ) : (
-              <AlertTriangle size={22} color="var(--danger)" />
-            )}
-            <div>
-              <div style={{ fontWeight: 600, color: summary.failed === 0 ? 'var(--success-text)' : 'var(--danger-text)' }}>
-                {summary.failed === 0 ? 'All Cryptographic Self-Tests Passed' : 'Cryptographic Self-Test Failures Detected'}
-              </div>
-              <div style={{ fontSize: '0.8125rem', color: 'var(--text-muted)' }}>
-                {summary.passed} of {summary.total} tests verified ({summary.failed} failed)
-              </div>
-            </div>
-          </div>
-          <span className={`badge ${summary.failed === 0 ? 'badge-success' : 'badge-danger'}`}>
-            {summary.failed === 0 ? '12/12 Verified' : `${summary.failed} Failed`}
-          </span>
-        </div>
+        <AlertBanner
+          variant={summary.failed === 0 ? 'success' : 'danger'}
+          title={summary.failed === 0 ? 'All Cryptographic Self-Tests Passed' : 'Cryptographic Self-Test Failures Detected'}
+          style={{ marginBottom: '20px' }}
+          action={
+            <span className={`badge ${summary.failed === 0 ? 'badge-success' : 'badge-danger'}`}>
+              {summary.failed === 0 ? '12/12 Verified' : `${summary.failed} Failed`}
+            </span>
+          }
+        >
+          {summary.passed} of {summary.total} tests verified ({summary.failed} failed)
+        </AlertBanner>
       )}
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))', gap: '14px' }}>
-        {testResults.map((res) => (
-          <div
-            key={res.id}
-            style={{
-              padding: '16px',
-              borderRadius: '10px',
-              background: 'var(--surface)',
-              border: '1px solid var(--border)',
-              display: 'flex',
-              flexDirection: 'column',
-              justifyContent: 'space-between'
-            }}
-          >
-            <div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '8px' }}>
-                <span style={{ fontSize: '0.75rem', fontFamily: 'var(--font-mono)', fontWeight: 600, color: 'var(--text-muted)' }}>
-                  {res.id}
-                </span>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                  <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: '2px' }}>
-                    <Clock size={12} />
-                    {res.durationMs} ms
+      {testResults.length === 0 && !running ? (
+        <EmptyState
+          icon={Cpu}
+          iconTone="neutral"
+          title="Self-Test Engine Ready"
+          description="Click the button above to run all 12 client-side Web Crypto and threat scanning test suites."
+        />
+      ) : (
+        <div className="cryptolab-grid" aria-live="polite">
+          {testResults.map((res) => (
+            <div key={res.id} className="detail-tile" style={{ background: 'var(--surface)', justifyContent: 'space-between', gap: '12px' }}>
+              <div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '8px', gap: '8px' }}>
+                  <span style={{ fontSize: '0.75rem', fontFamily: 'var(--font-mono)', fontWeight: 600, color: 'var(--text-muted)' }}>
+                    {res.id}
                   </span>
-                  {res.status === 'passed' ? (
-                    <span className="badge badge-success" style={{ fontSize: '0.7rem' }}>PASS</span>
-                  ) : (
-                    <span className="badge badge-danger" style={{ fontSize: '0.7rem' }}>FAIL</span>
-                  )}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <span className="tabular-nums" style={{ fontSize: '0.75rem', color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                      <Clock size={12} aria-hidden="true" />
+                      {res.durationMs} ms
+                    </span>
+                    <span className={`badge ${res.status === 'passed' ? 'badge-success' : 'badge-danger'}`} style={{ fontSize: '0.7rem' }}>
+                      {res.status === 'passed' ? 'PASS' : 'FAIL'}
+                    </span>
+                  </div>
+                </div>
+
+                <div style={{ fontWeight: 600, fontSize: '0.9375rem', color: 'var(--text)', marginBottom: '4px' }}>
+                  {res.title}
+                </div>
+                <div style={{ fontSize: '0.8125rem', color: 'var(--text-muted)' }}>
+                  {res.description}
                 </div>
               </div>
 
-              <div style={{ fontWeight: 600, fontSize: '0.9375rem', color: 'var(--text)', marginBottom: '4px' }}>
-                {res.title}
+              <div
+                style={{
+                  fontSize: '0.8125rem',
+                  padding: '8px 10px',
+                  borderRadius: 'var(--radius-sm)',
+                  background: res.status === 'passed' ? 'var(--surface-muted)' : 'var(--danger-light)',
+                  color: res.status === 'passed' ? 'var(--text)' : 'var(--danger-text)',
+                  fontFamily: res.message.includes('0x') || res.message.includes('bits') ? 'var(--font-mono)' : 'inherit',
+                  overflowWrap: 'anywhere'
+                }}
+              >
+                {res.message}
               </div>
-              <div style={{ fontSize: '0.8125rem', color: 'var(--text-muted)', marginBottom: '10px' }}>
-                {res.description}
-              </div>
             </div>
-
-            <div style={{
-              fontSize: '0.8125rem',
-              padding: '8px 10px',
-              borderRadius: '6px',
-              background: res.status === 'passed' ? 'var(--surface-muted)' : 'rgba(220, 38, 38, 0.05)',
-              color: res.status === 'passed' ? 'var(--text)' : 'var(--danger-text)',
-              fontFamily: res.message.includes('0x') || res.message.includes('bits') ? 'var(--font-mono)' : 'inherit',
-              wordBreak: 'break-all'
-            }}>
-              {res.message}
-            </div>
-          </div>
-        ))}
-
-        {testResults.length === 0 && !running && (
-          <div style={{
-            gridColumn: '1 / -1',
-            padding: '36px 20px',
-            textAlign: 'center',
-            background: 'var(--surface-muted)',
-            borderRadius: '10px',
-            border: '1px dashed var(--border)'
-          }}>
-            <Cpu size={36} color="var(--text-muted)" style={{ margin: '0 auto 12px auto', opacity: 0.6 }} />
-            <div style={{ fontWeight: 600, color: 'var(--text)', marginBottom: '4px' }}>
-              Self-Test Engine Ready
-            </div>
-            <div style={{ fontSize: '0.875rem', color: 'var(--text-muted)', maxWidth: '480px', margin: '0 auto 16px auto' }}>
-              Click the button above to run all 12 client-side Web Crypto and threat scanning test suites.
-            </div>
-          </div>
-        )}
-      </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

@@ -29,7 +29,41 @@ function openVaultDb() {
   });
 }
 
-export async function generateAndStoreDoctorKeys() {
+function normalizeRecordIdSet(ownedRecordIds) {
+  if (!ownedRecordIds) {
+    return null;
+  }
+  if (ownedRecordIds instanceof Set) {
+    return ownedRecordIds;
+  }
+  if (Array.isArray(ownedRecordIds)) {
+    return new Set(ownedRecordIds);
+  }
+  return null;
+}
+
+function belongsToUser(item, ownerId = null, ownedRecordIds = null) {
+  if (!ownerId && !ownedRecordIds) {
+    return true;
+  }
+  const idSet = normalizeRecordIdSet(ownedRecordIds);
+  if (item.owner_id) {
+    if (!ownerId || item.owner_id !== ownerId) {
+      return false;
+    }
+    return idSet ? idSet.has(item.record_id) : true;
+  }
+  if (idSet) {
+    return idSet.has(item.record_id);
+  }
+  return false;
+}
+
+function resolveDoctorStoreKeyId(doctorId = null) {
+  return doctorId ? `doctor_${doctorId}` : 'active_doctor_key';
+}
+
+export async function generateAndStoreDoctorKeys(doctorId = null, beforePersist = null) {
   const keyPair = await window.crypto.subtle.generateKey(
     {
       name: 'RSA-OAEP',
@@ -46,12 +80,21 @@ export async function generateAndStoreDoctorKeys() {
   const spkiB64 = uint8ArrayToBase64(spkiBytes);
   const fingerprint = await sha256Hex(spkiBytes);
 
+  // Register the public key first (if a callback is supplied) so that a failed
+  // registration never overwrites the existing non-extractable private key.
+  let registration = null;
+  if (typeof beforePersist === 'function') {
+    registration = await beforePersist(spkiB64, fingerprint);
+  }
+
   const db = await openVaultDb();
+  const keyId = resolveDoctorStoreKeyId(doctorId);
   await new Promise((resolve, reject) => {
     const tx = db.transaction(RSA_STORE_NAME, 'readwrite');
     const store = tx.objectStore(RSA_STORE_NAME);
     const item = {
-      id: 'active_doctor_key',
+      id: keyId,
+      doctor_id: doctorId || null,
       privateKey: keyPair.privateKey,
       spki_b64: spkiB64,
       fingerprint: fingerprint,
@@ -64,50 +107,75 @@ export async function generateAndStoreDoctorKeys() {
 
   return {
     spkiBase64: spkiB64,
-    fingerprint: fingerprint
+    fingerprint: fingerprint,
+    registration
   };
 }
 
-export async function getDoctorPrivateKey() {
+async function getDoctorRecordEntry(doctorId = null, expectedFingerprint = null) {
   const db = await openVaultDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(RSA_STORE_NAME, 'readonly');
     const store = tx.objectStore(RSA_STORE_NAME);
-    const req = store.get('active_doctor_key');
-    req.onsuccess = () => {
-      if (req.result && req.result.privateKey) {
-        resolve(req.result.privateKey);
-      } else {
-        resolve(null);
-      }
-    };
-    req.onerror = () => reject(req.error);
-  });
-}
+    const scopedId = resolveDoctorStoreKeyId(doctorId);
+    const req = store.get(scopedId);
 
-export async function getDoctorPublicKeyInfo() {
-  const db = await openVaultDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(RSA_STORE_NAME, 'readonly');
-    const store = tx.objectStore(RSA_STORE_NAME);
-    const req = store.get('active_doctor_key');
     req.onsuccess = () => {
       if (req.result) {
-        resolve({
-          spkiBase64: req.result.spki_b64,
-          fingerprint: req.result.fingerprint,
-          createdAt: req.result.created_at
-        });
-      } else {
-        resolve(null);
+        if (expectedFingerprint && req.result.fingerprint && req.result.fingerprint !== expectedFingerprint) {
+          resolve(null);
+          return;
+        }
+        resolve(req.result);
+        return;
       }
+      if (!doctorId) {
+        resolve(null);
+        return;
+      }
+      const fallbackReq = store.get('active_doctor_key');
+      fallbackReq.onsuccess = () => {
+        const legacy = fallbackReq.result;
+        if (!legacy) {
+          resolve(null);
+          return;
+        }
+        if (legacy.doctor_id && legacy.doctor_id !== doctorId) {
+          resolve(null);
+          return;
+        }
+        if (expectedFingerprint && legacy.fingerprint === expectedFingerprint) {
+          resolve(legacy);
+          return;
+        }
+        resolve(null);
+      };
+      fallbackReq.onerror = () => reject(fallbackReq.error);
     };
+
     req.onerror = () => reject(req.error);
   });
 }
 
-export async function hasDoctorKey() {
-  const key = await getDoctorPrivateKey();
+export async function getDoctorPrivateKey(doctorId = null, expectedFingerprint = null) {
+  const entry = await getDoctorRecordEntry(doctorId, expectedFingerprint);
+  return entry && entry.privateKey ? entry.privateKey : null;
+}
+
+export async function getDoctorPublicKeyInfo(doctorId = null, expectedFingerprint = null) {
+  const entry = await getDoctorRecordEntry(doctorId, expectedFingerprint);
+  if (!entry) {
+    return null;
+  }
+  return {
+    spkiBase64: entry.spki_b64,
+    fingerprint: entry.fingerprint,
+    createdAt: entry.created_at
+  };
+}
+
+export async function hasDoctorKey(doctorId = null, expectedFingerprint = null) {
+  const key = await getDoctorPrivateKey(doctorId, expectedFingerprint);
   return !!key;
 }
 
@@ -129,18 +197,15 @@ export async function unwrapRecordKey(wrappedKeyBase64, rsaPrivateKey) {
   );
 }
 
-export async function storeRecordKey(recordId, cryptoKey) {
+export async function storeRecordKey(recordId, cryptoKey, ownerId = null) {
   const db = await openVaultDb();
-  const rawBuffer = await exportRawKey(cryptoKey);
-  const rawBytes = new Uint8Array(rawBuffer);
-  const base64Key = uint8ArrayToBase64(rawBytes);
-
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, 'readwrite');
     const store = tx.objectStore(STORE_NAME);
     const item = {
       record_id: recordId,
-      key_b64: base64Key,
+      owner_id: ownerId || null,
+      key: cryptoKey,
       created_at: new Date().toISOString()
     };
     const req = store.put(item);
@@ -149,7 +214,7 @@ export async function storeRecordKey(recordId, cryptoKey) {
   });
 }
 
-export async function getRecordKey(recordId) {
+export async function getRecordKey(recordId, ownerId = null) {
   const db = await openVaultDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, 'readonly');
@@ -158,7 +223,19 @@ export async function getRecordKey(recordId) {
 
     req.onsuccess = async () => {
       const item = req.result;
-      if (!item || !item.key_b64) {
+      if (!item) {
+        resolve(null);
+        return;
+      }
+      if (ownerId && item.owner_id && item.owner_id !== ownerId) {
+        resolve(null);
+        return;
+      }
+      if (item.key) {
+        resolve(item.key);
+        return;
+      }
+      if (!item.key_b64) {
         resolve(null);
         return;
       }
@@ -175,7 +252,7 @@ export async function getRecordKey(recordId) {
   });
 }
 
-export async function listRecordKeys() {
+export async function listRecordKeys(ownerId = null, ownedRecordIds = null) {
   const db = await openVaultDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, 'readonly');
@@ -183,8 +260,8 @@ export async function listRecordKeys() {
     const req = store.getAll();
 
     req.onsuccess = () => {
-      const items = req.result || [];
-      resolve(items.map(item => ({
+      const items = (req.result || []).filter((item) => belongsToUser(item, ownerId, ownedRecordIds));
+      resolve(items.map((item) => ({
         record_id: item.record_id,
         created_at: item.created_at
       })));
@@ -194,60 +271,84 @@ export async function listRecordKeys() {
   });
 }
 
-export async function getKeyVaultCount() {
-  const db = await openVaultDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readonly');
-    const store = tx.objectStore(STORE_NAME);
-    const req = store.count();
+export async function getKeyVaultCount(ownerId = null, ownedRecordIds = null) {
+  if (!ownerId && !ownedRecordIds) {
+    const db = await openVaultDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const store = tx.objectStore(STORE_NAME);
+      const req = store.count();
 
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+  const scopedKeys = await listRecordKeys(ownerId, ownedRecordIds);
+  return scopedKeys.length;
 }
 
-export async function exportAllRecordKeys() {
+export async function exportAllRecordKeys(ownerId = null, ownedRecordIds = null) {
   const db = await openVaultDb();
-  return new Promise((resolve, reject) => {
+  const items = await new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, 'readonly');
     const store = tx.objectStore(STORE_NAME);
     const req = store.getAll();
-
-    req.onsuccess = () => {
-      const items = req.result || [];
-      const keyMap = {};
-      for (const item of items) {
-        keyMap[item.record_id] = item.key_b64;
-      }
-      resolve(keyMap);
-    };
-
+    req.onsuccess = () => resolve(req.result || []);
     req.onerror = () => reject(req.error);
   });
+
+  const scopedItems = items.filter((item) => belongsToUser(item, ownerId, ownedRecordIds));
+  const keyMap = {};
+  for (const item of scopedItems) {
+    if (item.key) {
+      const rawBuffer = await exportRawKey(item.key);
+      keyMap[item.record_id] = uint8ArrayToBase64(new Uint8Array(rawBuffer));
+    } else if (item.key_b64) {
+      keyMap[item.record_id] = item.key_b64;
+    }
+  }
+  return keyMap;
 }
 
-export async function importAllRecordKeys(keyMap) {
+export async function importAllRecordKeys(keyMap, ownerId = null) {
   if (!keyMap || typeof keyMap !== 'object') {
     throw new Error('Invalid key map supplied for vault import.');
   }
 
-  const db = await openVaultDb();
-  const entries = Object.entries(keyMap);
+  const importedEntries = [];
+  for (const [recordId, keyB64] of Object.entries(keyMap)) {
+    if (!recordId || !keyB64) continue;
+    const rawBytes = base64ToUint8Array(keyB64);
+    const cryptoKey = await importRawKey(rawBytes);
+    importedEntries.push({
+      record_id: recordId,
+      owner_id: ownerId || null,
+      key: cryptoKey,
+      created_at: new Date().toISOString()
+    });
+  }
 
+  const db = await openVaultDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, 'readwrite');
     const store = tx.objectStore(STORE_NAME);
 
-    for (const [recordId, keyB64] of entries) {
-      if (!recordId || !keyB64) continue;
-      store.put({
-        record_id: recordId,
-        key_b64: keyB64,
-        created_at: new Date().toISOString()
-      });
+    for (const entry of importedEntries) {
+      if (!entry.owner_id) {
+        const existingReq = store.get(entry.record_id);
+        existingReq.onsuccess = () => {
+          const existing = existingReq.result;
+          store.put({
+            ...entry,
+            owner_id: existing?.owner_id || null
+          });
+        };
+      } else {
+        store.put(entry);
+      }
     }
 
-    tx.oncomplete = () => resolve(entries.length);
+    tx.oncomplete = () => resolve(importedEntries.length);
     tx.onerror = () => reject(tx.error);
   });
 }
@@ -263,13 +364,33 @@ export async function removeRecordKey(recordId) {
   });
 }
 
-export async function clearKeyVault() {
+export async function clearKeyVault(ownerId = null, ownedRecordIds = null) {
   const db = await openVaultDb();
+  if (!ownerId && !ownedRecordIds) {
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      const req = store.clear();
+      req.onsuccess = () => resolve(true);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, 'readwrite');
     const store = tx.objectStore(STORE_NAME);
-    const req = store.clear();
-    req.onsuccess = () => resolve(true);
-    req.onerror = () => reject(req.error);
+    const getAllReq = store.getAll();
+
+    getAllReq.onsuccess = () => {
+      const items = getAllReq.result || [];
+      for (const item of items) {
+        if (belongsToUser(item, ownerId, ownedRecordIds)) {
+          store.delete(item.record_id);
+        }
+      }
+    };
+
+    tx.oncomplete = () => resolve(true);
+    tx.onerror = () => reject(tx.error);
   });
 }

@@ -219,12 +219,24 @@ export function validateMagicBytes(fileBytes, declaredMime) {
     throw new Error('File too small to be a valid document or image.');
   }
 
+  const normalizedMime = typeof declaredMime === 'string'
+    ? declaredMime.split(';')[0].trim().toLowerCase()
+    : '';
+
   const isPdf = fileBytes[0] === 0x25 && fileBytes[1] === 0x50 && fileBytes[2] === 0x44 && fileBytes[3] === 0x46 && fileBytes[4] === 0x2D;
   const isPng = fileBytes[0] === 0x89 && fileBytes[1] === 0x50 && fileBytes[2] === 0x4E && fileBytes[3] === 0x47 &&
                 fileBytes[4] === 0x0D && fileBytes[5] === 0x0A && fileBytes[6] === 0x1A && fileBytes[7] === 0x0A;
   const isJpeg = fileBytes[0] === 0xFF && fileBytes[1] === 0xD8 && fileBytes[2] === 0xFF;
 
-  if (declaredMime === 'application/pdf') {
+  const verifyPngChunk = () => {
+    if (fileBytes.length >= 16) {
+      const ihdr = new TextDecoder('latin1').decode(fileBytes.slice(12, 16));
+      if (ihdr !== 'IHDR') throw new Error('Invalid PNG structure: IHDR chunk missing.');
+    }
+    return 'image/png';
+  };
+
+  if (normalizedMime === 'application/pdf') {
     if (!isPdf) throw new Error('File does not match declared PDF format (%PDF- signature missing).');
     const tailStart = Math.max(0, fileBytes.length - 1024);
     const tailString = new TextDecoder('latin1').decode(fileBytes.slice(tailStart));
@@ -232,20 +244,32 @@ export function validateMagicBytes(fileBytes, declaredMime) {
       throw new Error('Corrupted or truncated PDF: %%EOF marker missing from file footer.');
     }
     return 'application/pdf';
-  } else if (declaredMime === 'image/png') {
-    if (!isPng) throw new Error('File does not match declared PNG format signature.');
-    if (fileBytes.length >= 16) {
-      const ihdr = new TextDecoder('latin1').decode(fileBytes.slice(12, 16));
-      if (ihdr !== 'IHDR') throw new Error('Invalid PNG structure: IHDR chunk missing.');
-    }
-    return 'image/png';
-  } else if (declaredMime === 'image/jpeg' || declaredMime === 'image/jpg') {
-    if (!isJpeg) throw new Error('File does not match declared JPEG format signature.');
-    return 'image/jpeg';
   }
 
-  if (isPdf) return 'application/pdf';
-  if (isPng) return 'image/png';
+  const isWebP = fileBytes.length >= 12 &&
+                 fileBytes[0] === 0x52 && fileBytes[1] === 0x49 && fileBytes[2] === 0x46 && fileBytes[3] === 0x46 &&
+                 fileBytes[8] === 0x57 && fileBytes[9] === 0x45 && fileBytes[10] === 0x42 && fileBytes[11] === 0x50;
+
+  const imageMimes = ['image/png', 'image/x-png', 'image/jpeg', 'image/jpg', 'image/pjpeg'];
+  if (imageMimes.includes(normalizedMime)) {
+    if (isPng) return verifyPngChunk();
+    if (isJpeg) return 'image/jpeg';
+    const webpHint = isWebP ? ' (WebP image detected; please convert or export as PNG, JPEG, or PDF)' : '';
+    if (normalizedMime === 'image/png' || normalizedMime === 'image/x-png') {
+      throw new Error(`File does not match declared PNG format signature${webpHint}.`);
+    }
+    throw new Error(`File does not match declared JPEG format signature${webpHint}.`);
+  }
+
+  if (isPdf) {
+    const tailStart = Math.max(0, fileBytes.length - 1024);
+    const tailString = new TextDecoder('latin1').decode(fileBytes.slice(tailStart));
+    if (!tailString.includes('%%EOF')) {
+      throw new Error('Corrupted or truncated PDF: %%EOF marker missing from file footer.');
+    }
+    return 'application/pdf';
+  }
+  if (isPng) return verifyPngChunk();
   if (isJpeg) return 'image/jpeg';
 
   throw new Error('Unsupported format. Only authentic PDF, PNG, and JPEG documents are permitted.');
@@ -272,4 +296,42 @@ export function scanPdfForActiveContent(fileBytes) {
     }
   }
   return true;
+}
+
+export async function decryptAuthorizedRecordPackage(
+  recordId,
+  { apiClient, getDoctorPrivateKey, getEtaPrivateKey, unwrapRecordKey }
+) {
+  const resData = await apiClient.get(`/records/${recordId}/package`);
+  const { package: pkg, envelope, package_hash: expectedHash } = resData;
+  if (!pkg) {
+    throw new Error('Encrypted package unavailable from server.');
+  }
+  if (pkg.record_id !== recordId) {
+    throw new Error('Package/record mismatch: server returned a package bound to a different record.');
+  }
+  if (expectedHash) {
+    const computedHash = await sha256Hex(canonicalize(pkg));
+    if (computedHash.toLowerCase() !== expectedHash.toLowerCase()) {
+      throw new Error(`Integrity hash mismatch: Computed ${computedHash} != Declared ${expectedHash}`);
+    }
+  }
+  if (!envelope || !envelope.wrapped_key) {
+    throw new Error('No recipient key envelope found for your doctor account on this record.');
+  }
+
+  let unwrappedAesKey;
+  if (envelope.recipient_user_id === 'emergency_triage' || Boolean(envelope.eta_key_fingerprint)) {
+    const etaPrivKey = await getEtaPrivateKey();
+    unwrappedAesKey = await unwrapRecordKey(envelope.wrapped_key, etaPrivKey);
+  } else {
+    const rsaPrivKey = await getDoctorPrivateKey();
+    if (!rsaPrivKey) {
+      throw new Error('Your RSA private key was not found in this browser. Please generate and register a new keypair.');
+    }
+    unwrappedAesKey = await unwrapRecordKey(envelope.wrapped_key, rsaPrivKey);
+  }
+
+  const plaintextBytes = await decryptPackage(pkg, unwrappedAesKey);
+  return { pkg, envelope, plaintextBytes };
 }

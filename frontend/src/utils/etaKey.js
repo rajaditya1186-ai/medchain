@@ -1,21 +1,22 @@
+import { ALLOW_DEMO_ETA_KEY, ETA_PRIVATE_KEY_ENV } from '../config/constants';
+
 export async function fetchEtaPrivateKeyPem() {
-  if (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.VITE_ETA_PRIVATE_KEY_PEM) {
-    return import.meta.env.VITE_ETA_PRIVATE_KEY_PEM;
+  if (ALLOW_DEMO_ETA_KEY && ETA_PRIVATE_KEY_ENV) {
+    return ETA_PRIVATE_KEY_ENV;
   }
   if (typeof sessionStorage !== 'undefined') {
     const sessionPem = sessionStorage.getItem('medchain_eta_private_key');
     if (sessionPem) return sessionPem;
   }
-  try {
-    const res = await fetch('/zkp/eta_private_key.pem');
-    if (res.ok) {
-      const pem = await res.text();
-      if (pem && pem.includes('PRIVATE KEY')) {
-        return pem;
-      }
-    }
-  } catch (err) {}
   return null;
+}
+
+export function storeEtaPrivateKeyPem(pem) {
+  if (typeof sessionStorage !== 'undefined' && pem && pem.includes('PRIVATE KEY')) {
+    sessionStorage.setItem('medchain_eta_private_key', pem.trim());
+    return true;
+  }
+  return false;
 }
 
 export function pemToDer(pem) {
@@ -44,7 +45,7 @@ export async function getEtaPrivateKey() {
       name: 'RSA-OAEP',
       hash: 'SHA-256'
     },
-    true,
+    false,
     ['decrypt', 'unwrapKey']
   );
 }

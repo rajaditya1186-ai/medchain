@@ -1,0 +1,26 @@
+.git/
+**/node_modules/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+frontend/dist/
+frontend/test-results/
+playwright-report/
+data/
+backend/data/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.vault.json
+.medchain-vault.json
+scratch/
+*.log
+MedChain Phase I.pdf
+MedChain Phase I.pptx
+MedChain_Literature_Survey.pdf
+report/
+report_reference/
+conference_submission/
+MedChain_Final_7_Files/

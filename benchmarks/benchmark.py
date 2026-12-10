@@ -10,6 +10,7 @@ import uuid
 sys.path.insert(0, os.path.abspath("backend"))
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from app.config import settings
 from app.services.blockchain_service import blockchain_service
 
 def format_throughput(size_bytes: int, duration_sec: float) -> float:

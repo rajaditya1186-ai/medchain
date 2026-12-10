@@ -12,13 +12,13 @@ export default function ToastContainer() {
   const renderIcon = (type) => {
     switch (type) {
       case 'success':
-        return <CheckCircle2 size={18} color="var(--success)" />;
+        return <CheckCircle2 size={18} color="var(--success)" aria-hidden="true" />;
       case 'error':
-        return <AlertCircle size={18} color="var(--danger)" />;
+        return <AlertCircle size={18} color="var(--danger)" aria-hidden="true" />;
       case 'warning':
-        return <AlertTriangle size={18} color="var(--warning)" />;
+        return <AlertTriangle size={18} color="var(--warning)" aria-hidden="true" />;
       default:
-        return <Info size={18} color="var(--primary)" />;
+        return <Info size={18} color="var(--primary)" aria-hidden="true" />;
     }
   };
 
@@ -34,12 +34,12 @@ export default function ToastContainer() {
           <span style={{ flex: 1, fontSize: '0.875rem' }}>{toast.message}</span>
           <button
             type="button"
-            className="btn btn-ghost"
-            style={{ padding: '4px', minWidth: 'auto', borderRadius: '50%' }}
+            className="btn-icon"
+            style={{ width: '26px', height: '26px', borderRadius: '50%' }}
             onClick={() => removeToast(toast.id)}
             aria-label="Dismiss notification"
           >
-            <X size={14} />
+            <X size={14} aria-hidden="true" />
           </button>
         </div>
       ))}

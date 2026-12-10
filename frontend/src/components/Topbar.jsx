@@ -1,5 +1,5 @@
 import React from 'react';
-import { RotateCw, Activity, Server, AlertTriangle } from 'lucide-react';
+import { RotateCw, Menu } from 'lucide-react';
 
 export default function Topbar({
   currentView,
@@ -7,7 +7,8 @@ export default function Topbar({
   checkingHealth,
   refreshHealth,
   pingLatency,
-  onOpenTelemetry
+  onOpenTelemetry,
+  onOpenMobileNav
 }) {
   const getTitles = () => {
     switch (currentView) {
@@ -58,9 +59,19 @@ export default function Topbar({
 
   return (
     <header className="topbar">
-      <div className="topbar-title-area">
-        <h2 className="topbar-title">{title}</h2>
-        <span className="topbar-subtitle">{subtitle}</span>
+      <div className="topbar-left">
+        <button
+          type="button"
+          className="sidebar-mobile-toggle"
+          onClick={onOpenMobileNav}
+          aria-label="Open navigation menu"
+        >
+          <Menu size={20} aria-hidden="true" />
+        </button>
+        <div className="topbar-title-area">
+          <h2 className="topbar-title">{title}</h2>
+          <span className="topbar-subtitle">{subtitle}</span>
+        </div>
       </div>
 
       <div className="topbar-actions">
@@ -70,10 +81,10 @@ export default function Topbar({
           onClick={onOpenTelemetry}
           title="Click to view detailed system telemetry"
         >
-          <span className={`pulsing-dot ${dotClass}`} />
+          <span className={`pulsing-dot ${dotClass}`} aria-hidden="true" />
           <span>{pillText}</span>
           {pingLatency !== null && pingLatency !== undefined && (
-            <span style={{ opacity: 0.85, fontSize: '0.75rem' }} className="tabular-nums">
+            <span className="tabular-nums" style={{ opacity: 0.85, fontSize: 'var(--text-xs)' }}>
               ({pingLatency}ms)
             </span>
           )}
@@ -81,13 +92,13 @@ export default function Topbar({
 
         <button
           type="button"
-          className="btn btn-secondary"
+          className="btn btn-secondary btn-sm"
           onClick={refreshHealth}
           disabled={checkingHealth}
+          aria-busy={checkingHealth ? 'true' : 'false'}
           aria-label="Refresh system health"
-          style={{ padding: '8px 14px', height: '36px' }}
         >
-          <RotateCw size={15} style={{ animation: checkingHealth ? 'spin 1s linear infinite' : 'none' }} />
+          <RotateCw size={15} className={checkingHealth ? 'spin' : ''} aria-hidden="true" />
           <span>Refresh</span>
         </button>
       </div>

@@ -2,16 +2,36 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List
 from fastapi import HTTPException, status
+from pymongo.errors import DuplicateKeyError
 import py_ecc.bn128 as bn128
 from app.config import settings
 from app.services.blockchain_service import blockchain_service
+from app.utils.logging_utils import get_logger
+
+logger = get_logger(__name__)
+_CANONICAL_DECIMAL_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
+
+def _validate_canonical_field_signal(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not _CANONICAL_DECIMAL_RE.match(value):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Invalid public signal representation in {label}."
+        )
+    num = int(value)
+    if num >= bn128.curve_order:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Public signal exceeds BN254 scalar field order in {label}."
+        )
+    return str(num)
 
 def compute_field_hash(value: str) -> str:
     digest = hashlib.sha256(str(value).encode("utf-8")).digest()
@@ -37,9 +57,10 @@ def _resolve_repo_path(rel_path: str) -> str:
 def load_merkle_tree_data() -> Dict[str, Any]:
     tree_path = _resolve_repo_path(settings.ZKP_MERKLE_TREE_PATH)
     if not os.path.exists(tree_path):
+        logger.error("Merkle tree metadata missing at resolved path %s", tree_path)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Merkle tree metadata not found at {tree_path}"
+            detail="Emergency Merkle tree configuration is not available."
         )
     with open(tree_path, "r", encoding="utf-8") as f:
         return json.load(f)
@@ -78,11 +99,27 @@ def get_eta_public_key_info() -> Dict[str, Any]:
         "key_size": 2048
     }
 
+def _validate_g1_point(point: Any, label: str) -> None:
+    if not isinstance(point, (list, tuple)) or len(point) < 2:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"Invalid {label} point format.")
+    px, py = int(point[0]), int(point[1])
+    if px == 0 and py == 0:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"Point at infinity rejected in {label}.")
+    pt = (bn128.FQ(px), bn128.FQ(py))
+    if not bn128.is_on_curve(pt, bn128.b):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"{label} point is not on curve.")
+    if bn128.is_inf(pt):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"{label} point is infinite.")
+    if not bn128.is_inf(bn128.multiply(pt, bn128.curve_order)):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"{label} point is not in subgroup.")
+
 def validate_curve_and_subgroup(proof: Dict[str, Any], public_signals: List[str]) -> None:
     if not isinstance(proof, dict):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid proof structure.")
-    if not isinstance(public_signals, list) or len(public_signals) < 5:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Public signals must contain at least 5 signals.")
+    if not isinstance(public_signals, list) or len(public_signals) != 5:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Public signals must contain exactly 5 canonical signals.")
+    for idx, sig in enumerate(public_signals):
+        _validate_canonical_field_signal(sig, f"public_signals[{idx}]")
 
     pi_a = proof.get("pi_a")
     pi_b = proof.get("pi_b")
@@ -92,27 +129,8 @@ def validate_curve_and_subgroup(proof: Dict[str, Any], public_signals: List[str]
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Proof points missing pi_a, pi_b, or pi_c.")
 
     try:
-        ax, ay = int(pi_a[0]), int(pi_a[1])
-        if ax == 0 and ay == 0:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Point at infinity rejected in pi_a.")
-        pt_a = (bn128.FQ(ax), bn128.FQ(ay))
-        if not bn128.is_on_curve(pt_a, bn128.b):
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="pi_a point is not on curve.")
-        if bn128.is_inf(pt_a):
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="pi_a point is infinite.")
-        if not bn128.is_inf(bn128.multiply(pt_a, bn128.curve_order)):
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="pi_a point is not in subgroup.")
-
-        cx, cy = int(pi_c[0]), int(pi_c[1])
-        if cx == 0 and cy == 0:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Point at infinity rejected in pi_c.")
-        pt_c = (bn128.FQ(cx), bn128.FQ(cy))
-        if not bn128.is_on_curve(pt_c, bn128.b):
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="pi_c point is not on curve.")
-        if bn128.is_inf(pt_c):
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="pi_c point is infinite.")
-        if not bn128.is_inf(bn128.multiply(pt_c, bn128.curve_order)):
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="pi_c point is not in subgroup.")
+        _validate_g1_point(pi_a, "pi_a")
+        _validate_g1_point(pi_c, "pi_c")
 
         bx0, bx1 = int(pi_b[0][0]), int(pi_b[0][1])
         by0, by1 = int(pi_b[1][0]), int(pi_b[1][1])
@@ -128,14 +146,24 @@ def validate_curve_and_subgroup(proof: Dict[str, Any], public_signals: List[str]
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"Curve validation failure: {str(exc)}")
+        logger.warning("Elliptic curve point validation failed: %s", exc)
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Curve validation failure: malformed elliptic curve coordinates.")
 
 def verify_groth16_snarkjs(proof: Dict[str, Any], public_signals: List[str]) -> None:
+    if not isinstance(public_signals, list) or len(public_signals) != 5:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Malformed public signals array: expected 5 canonical field signals."
+        )
+    for idx, sig in enumerate(public_signals):
+        _validate_canonical_field_signal(sig, f"public_signals[{idx}]")
+
     vk_path = _resolve_repo_path(settings.ZKP_VERIFICATION_KEY_PATH)
     if not os.path.exists(vk_path):
+        logger.error("Groth16 verification key missing at resolved path %s", vk_path)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Verification key not found at {vk_path}"
+            detail="Groth16 verification key configuration is not available."
         )
 
     node_bin = shutil.which("node") or "node"
@@ -167,7 +195,7 @@ def verify_groth16_snarkjs(proof: Dict[str, Any], public_signals: List[str]) -> 
                 capture_output=True,
                 text=True,
                 shell=False,
-                timeout=90.0
+                timeout=settings.ZKP_VERIFY_TIMEOUT_SECONDS
             )
             if result.returncode != 0 or "OK!" not in result.stdout:
                 raise HTTPException(
@@ -182,20 +210,19 @@ def verify_groth16_snarkjs(proof: Dict[str, Any], public_signals: List[str]) -> 
                 detail="Groth16 verification timed out."
             )
         except Exception as exc:
+            logger.error("Groth16 verifier execution error: %s", exc)
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Groth16 verifier execution failed: {str(exc)}"
+                detail="Groth16 verifier execution failed."
             )
 
-def execute_emergency_verification(
+def _verify_zkp_claims(
     proof: Dict[str, Any],
     public_signals: List[str],
-    record_id: str,
-    doctor_id: str,
-    db: Any
-) -> Dict[str, Any]:
+    target_binding_id: str,
+    doctor_id: str
+) -> tuple[str, int]:
     validate_curve_and_subgroup(proof, public_signals)
-
     verify_groth16_snarkjs(proof, public_signals)
 
     active_root = get_active_merkle_root()
@@ -206,12 +233,12 @@ def execute_emergency_verification(
             detail="Submitted Merkle root does not match active registered emergency root."
         )
 
-    expected_record_hash = compute_field_hash(record_id)
+    expected_record_hash = compute_field_hash(target_binding_id)
     submitted_record_hash = str(public_signals[2])
     if submitted_record_hash != expected_record_hash:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Record ID binding mismatch in public signals."
+            detail="Target binding mismatch in public signals."
         )
 
     expected_doctor_hash = compute_field_hash(doctor_id)
@@ -237,35 +264,54 @@ def execute_emergency_verification(
             detail="Proof timestamp is outside permitted freshness window."
         )
 
-    nullifier = str(public_signals[0])
-    existing_nullifier = db.zkp_nullifiers.find_one({"nullifier": nullifier})
-    if existing_nullifier:
+    nullifier = _validate_canonical_field_signal(public_signals[0], "nullifier")
+    return nullifier, now
+
+def _consume_nullifier(db: Any, nullifier: str, target_id: str, doctor_id: str, now: int) -> None:
+    try:
+        db.zkp_nullifiers.insert_one({
+            "_id": nullifier,
+            "nullifier": nullifier,
+            "record_id": target_id,
+            "doctor_id": doctor_id,
+            "used_at": now
+        })
+    except DuplicateKeyError:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Nullifier reused: emergency proof has already been redeemed."
         )
 
-    db.zkp_nullifiers.insert_one({
-        "nullifier": nullifier,
+def _grant_single_record_emergency(
+    db: Any,
+    record_id: str,
+    doctor_id: str,
+    nullifier: str,
+    now: int,
+    expires_at: int,
+    patient_id: str = "",
+    scope: str = "single_record",
+    reason: str = ""
+) -> None:
+    grant_doc: Dict[str, Any] = {
         "record_id": record_id,
         "doctor_id": doctor_id,
-        "used_at": now
-    })
-
-    grant_minutes = settings.EMERGENCY_GRANT_MINUTES
-    expires_at = now + (grant_minutes * 60)
-
-    db.emergency_grants.insert_one({
-        "record_id": record_id,
-        "doctor_id": doctor_id,
         "nullifier": nullifier,
+        "scope": scope,
         "created_at": now,
         "expires_at": expires_at,
         "active": True
-    })
+    }
+    if patient_id:
+        grant_doc["patient_id"] = patient_id
+    if reason:
+        grant_doc["reason"] = reason
+    db.emergency_grants.insert_one(grant_doc)
 
     db.audit_logs.insert_one({
         "action": "emergency_access_granted",
+        "scope": scope,
+        "patient_id": patient_id or None,
         "record_id": record_id,
         "doctor_id": doctor_id,
         "nullifier": nullifier,
@@ -274,14 +320,46 @@ def execute_emergency_verification(
     })
 
     try:
-        blockchain_service.log_emergency(
+        tx_res = blockchain_service.log_emergency(
             record_id=record_id,
             doctor_id=doctor_id,
             nullifier_str=nullifier,
             expires_at=expires_at
         )
-    except Exception:
-        pass
+        if tx_res and tx_res.get("tx_hash"):
+            db.emergency_grants.update_one(
+                {"nullifier": nullifier, "record_id": record_id},
+                {"$set": {"blockchain_tx_hash": tx_res["tx_hash"]}}
+            )
+    except Exception as exc:
+        logger.warning("On-chain emergency log skipped for record %s: %s", record_id, exc)
+
+def execute_emergency_verification(
+    proof: Dict[str, Any],
+    public_signals: List[str],
+    record_id: str,
+    doctor_id: str,
+    db: Any
+) -> Dict[str, Any]:
+    nullifier, now = _verify_zkp_claims(
+        proof=proof,
+        public_signals=public_signals,
+        target_binding_id=record_id,
+        doctor_id=doctor_id
+    )
+    _consume_nullifier(db, nullifier, record_id, doctor_id, now)
+
+    grant_minutes = settings.EMERGENCY_GRANT_MINUTES
+    expires_at = now + (grant_minutes * 60)
+
+    _grant_single_record_emergency(
+        db=db,
+        record_id=record_id,
+        doctor_id=doctor_id,
+        nullifier=nullifier,
+        now=now,
+        expires_at=expires_at
+    )
 
     return {
         "status": "granted",
@@ -289,5 +367,107 @@ def execute_emergency_verification(
         "expires_at": expires_at,
         "grant_minutes": grant_minutes,
         "nullifier": nullifier,
-        "disclaimer": "Emergency break-glass access granted for 60 minutes. Logged permanently on-chain."
+        "disclaimer": f"Emergency break-glass access granted for {grant_minutes} minutes. Logged permanently on-chain."
+    }
+
+def _resolve_patient_user(patient_identifier: str, db: Any) -> Dict[str, Any] | None:
+    raw_ident = (patient_identifier or "").strip()
+    if not raw_ident:
+        return None
+    lower_ident = raw_ident.lower()
+    patient = db.users.find_one({
+        "role": "patient",
+        "$or": [
+            {"_id": raw_ident},
+            {"email": lower_ident}
+        ]
+    })
+    if patient:
+        return patient
+    record = db.records.find_one({"_id": raw_ident}, {"owner_id": 1})
+    if record and record.get("owner_id"):
+        return db.users.find_one({"_id": record["owner_id"], "role": "patient"})
+    return None
+
+def execute_emergency_patient_verification(
+    proof: Dict[str, Any],
+    public_signals: List[str],
+    patient_identifier: str,
+    doctor_id: str,
+    db: Any,
+    reason: str = ""
+) -> Dict[str, Any]:
+    clean_ident = (patient_identifier or "").strip()
+    binding_target = f"patient-full:{clean_ident.lower()}"
+
+    nullifier, now = _verify_zkp_claims(
+        proof=proof,
+        public_signals=public_signals,
+        target_binding_id=binding_target,
+        doctor_id=doctor_id
+    )
+
+    patient = _resolve_patient_user(clean_ident, db)
+    if not patient:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: You do not have permission to request emergency access for this patient."
+        )
+
+    patient_id = str(patient["_id"])
+    _consume_nullifier(db, nullifier, binding_target, doctor_id, now)
+
+    grant_minutes = settings.EMERGENCY_GRANT_MINUTES
+    expires_at = now + (grant_minutes * 60)
+
+    patient_records = list(
+        db.records.find({"owner_id": patient_id}, {"_id": 1}).sort("uploaded_at", -1)
+    )
+    record_ids = [str(r["_id"]) for r in patient_records]
+
+    if record_ids:
+        for rec_id in record_ids:
+            _grant_single_record_emergency(
+                db=db,
+                record_id=rec_id,
+                doctor_id=doctor_id,
+                nullifier=nullifier,
+                now=now,
+                expires_at=expires_at,
+                patient_id=patient_id,
+                scope="patient_full",
+                reason=reason
+            )
+    else:
+        db.audit_logs.insert_one({
+            "action": "emergency_access_granted",
+            "scope": "patient_full",
+            "patient_id": patient_id,
+            "record_id": None,
+            "doctor_id": doctor_id,
+            "nullifier": nullifier,
+            "expires_at": expires_at,
+            "timestamp": datetime.now(timezone.utc).isoformat()
+        })
+
+    return {
+        "status": "granted",
+        "patient_id": patient_id,
+        "patient_name": patient.get("name") or "Patient",
+        "patient_email": patient.get("email") or "",
+        "blood_group": patient.get("blood_group"),
+        "known_allergies": patient.get("known_allergies"),
+        "emergency_contact_name": patient.get("emergency_contact_name"),
+        "emergency_contact_phone": patient.get("emergency_contact_phone"),
+        "date_of_birth": patient.get("date_of_birth") or patient.get("dob"),
+        "gender": patient.get("gender"),
+        "record_ids": record_ids,
+        "records_granted": len(record_ids),
+        "expires_at": expires_at,
+        "grant_minutes": grant_minutes,
+        "nullifier": nullifier,
+        "disclaimer": (
+            f"Emergency break-glass granted across {len(record_ids)} patient record(s) for "
+            f"{grant_minutes} minutes. Logged permanently on-chain."
+        )
     }

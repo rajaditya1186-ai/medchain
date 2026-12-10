@@ -1,0 +1,15 @@
+{
+  "aes_key_b64": "HLElXWh9CICo8vtSNfh9QyI42huWmNuIqb05tK4RDUk=",
+  "canonical_package_hash": "ba1960d3d1bc64b40df3ffc3287b09caa33ff0dbeefd8d3964b2de7c4c8b698f",
+  "description": "Synthetic non-PHI Phase 0 regression fixture for backward-compatibility decryption testing",
+  "package": {
+    "algorithm": "AES-256-GCM",
+    "ciphertext": "Nf3qQMbAW/G5/wdyCxRaW+kETImpMpKoaYNCQA+wZvyLFFsE7vt7mQRNe3q+n6LS+y8NoCu9nTSDv+1p6EbwgZFWQxQ4rZpfO4XOPeEeNdhNDzkNXBnChytDtWLf9S9gHw==",
+    "iv": "qNGjAv01/CwAN82d",
+    "record_id": "00000000-0000-4000-8000-000000000001",
+    "version": 1
+  },
+  "plaintext_b64": "JVBERi0xLjQKMSAwIG9iago8PCAvVGl0bGUgKFN5bnRoZXRpYyBQaGFzZSAwIFJlZ3Jlc3Npb24gRml4dHVyZSkgPj4KZW5kb2JqCiUlRU9G",
+  "plaintext_sha256": "2c9d6ba7038ace191179c17345619e1d298576fbb31d990d4b5999edfe4e15d4",
+  "record_id": "00000000-0000-4000-8000-000000000001"
+}

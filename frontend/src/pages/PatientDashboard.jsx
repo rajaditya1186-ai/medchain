@@ -1,15 +1,13 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { 
-  Shield, 
-  Lock, 
-  KeyRound, 
-  Activity, 
-  Database, 
-  Link as LinkIcon, 
-  AlertTriangle, 
-  X, 
-  Download, 
-  Upload, 
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import {
+  Shield,
+  Lock,
+  KeyRound,
+  Link as LinkIcon,
+  AlertTriangle,
+  X,
+  Download,
+  Upload,
   RefreshCw,
   FileText,
   Cpu,
@@ -17,21 +15,24 @@ import {
   Ban,
   Clock,
   ShieldCheck,
-  CheckCircle2,
-  AlertCircle,
-  Trash2
+  Trash2,
+  Eye,
+  Siren
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { apiClient } from '../api/client';
 import { getKeyVaultCount, listRecordKeys, getRecordKey, clearKeyVault, removeRecordKey } from '../utils/keyVault';
-import { exportRawKey, wrapAesKeyWithSpki } from '../utils/crypto';
+import { exportRawKey, wrapAesKeyWithSpki, computeSpkiFingerprint } from '../utils/crypto';
+import { formatDoctorName, formatRemainingCountdown, formatOperationLabel, parseExpiresAtMs } from '../utils/formatters';
 import RecordUpload from '../components/RecordUpload';
 import RecordList from '../components/RecordList';
 import RecordInspectorDrawer from '../components/RecordInspectorDrawer';
 import CryptoLabPanel from '../components/CryptoLabPanel';
 import VaultBackupModal from '../components/VaultBackupModal';
 import ShareRecordModal from '../components/ShareRecordModal';
+import BentoMetrics from '../components/BentoMetrics';
+import { TabNav, EmptyState, SkeletonTable, Modal, ConfirmModal } from '../components/ui';
 
 export default function PatientDashboard() {
   const { user } = useAuth();
@@ -39,6 +40,7 @@ export default function PatientDashboard() {
 
   const [activeTab, setActiveTab] = useState('records');
   const [records, setRecords] = useState([]);
+  const [recordsLoaded, setRecordsLoaded] = useState(false);
   const [loadingRecords, setLoadingRecords] = useState(false);
   const [vaultKeyCount, setVaultKeyCount] = useState(0);
   const [vaultKeys, setVaultKeys] = useState([]);
@@ -51,6 +53,10 @@ export default function PatientDashboard() {
 
   const [accessRequests, setAccessRequests] = useState([]);
   const [loadingRequests, setLoadingRequests] = useState(false);
+  const [accessActivity, setAccessActivity] = useState({ grants: [], access_logs: [] });
+  const [loadingActivity, setLoadingActivity] = useState(false);
+  const [accessFilterRecordId, setAccessFilterRecordId] = useState('');
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [approvingRequestId, setApprovingRequestId] = useState(null);
   const [selectedExpiryMap, setSelectedExpiryMap] = useState({});
 
@@ -62,6 +68,7 @@ export default function PatientDashboard() {
     try {
       const data = await apiClient.get('/records');
       setRecords(data || []);
+      setRecordsLoaded(true);
     } catch (err) {
       showToast(err.response?.data?.detail || 'Failed to load records repository', 'error');
     } finally {
@@ -69,60 +76,123 @@ export default function PatientDashboard() {
     }
   }, [showToast]);
 
+  const ownedRecordIds = useMemo(
+    () => (recordsLoaded ? new Set(records.map((r) => r.id)) : null),
+    [records, recordsLoaded]
+  );
+
   const fetchAccessRequests = useCallback(async () => {
     setLoadingRequests(true);
     try {
       const data = await apiClient.get('/access/requests');
       setAccessRequests(Array.isArray(data) ? data : []);
     } catch (err) {
-      console.error(err);
+      showToast(err.response?.data?.detail || 'Failed to load access requests', 'error');
     } finally {
       setLoadingRequests(false);
     }
-  }, []);
+  }, [showToast]);
+
+  const fetchAccessActivity = useCallback(async () => {
+    setLoadingActivity(true);
+    try {
+      const data = await apiClient.get('/access/activity');
+      setAccessActivity({
+        grants: Array.isArray(data?.grants) ? data.grants : [],
+        access_logs: Array.isArray(data?.access_logs) ? data.access_logs : []
+      });
+    } catch (err) {
+      showToast(err.response?.data?.detail || 'Failed to load doctor access activity', 'error');
+    } finally {
+      setLoadingActivity(false);
+    }
+  }, [showToast]);
 
   const refreshVaultStatus = useCallback(async () => {
     try {
-      const count = await getKeyVaultCount();
+      const ownerId = user?.id ?? null;
+      const count = await getKeyVaultCount(ownerId, ownedRecordIds);
       setVaultKeyCount(count);
-      const keys = await listRecordKeys();
+      const keys = await listRecordKeys(ownerId, ownedRecordIds);
       setVaultKeys(keys);
     } catch (err) {
-      console.error(err);
     }
-  }, []);
+  }, [user?.id, ownedRecordIds]);
 
-  const handleClearVault = async () => {
-    if (!window.confirm('Are you sure you want to clear your local Browser Key Vault? This deletes all AES keys stored in IndexedDB. Make sure you have exported a vault backup first.')) {
-      return;
-    }
-    try {
-      await clearKeyVault();
-      await refreshVaultStatus();
-      showToast('Browser Key Vault successfully cleared.', 'success');
-    } catch (err) {
-      showToast('Failed to clear vault: ' + (err.message || 'Unknown error'), 'error');
-    }
+  const [vaultConfirmAction, setVaultConfirmAction] = useState(null);
+  const [vaultBusy, setVaultBusy] = useState(false);
+
+  const handleClearVault = () => {
+    setVaultConfirmAction({ type: 'clear' });
   };
 
-  const handleRemoveSingleKey = async (recordId) => {
-    if (!window.confirm(`Permanently remove key for record ${recordId.slice(0, 8)}... from browser vault?`)) {
+  const handleRemoveSingleKey = (recordId) => {
+    setVaultConfirmAction({ type: 'remove', recordId });
+  };
+
+  const executeVaultConfirm = async () => {
+    if (!vaultConfirmAction) {
       return;
     }
+    setVaultBusy(true);
     try {
-      await removeRecordKey(recordId);
-      await refreshVaultStatus();
-      showToast(`Key for record ${recordId.slice(0, 8)} removed from vault.`, 'success');
+      if (vaultConfirmAction.type === 'clear') {
+        await clearKeyVault(user?.id ?? null, ownedRecordIds);
+        await refreshVaultStatus();
+        showToast('Browser Key Vault successfully cleared.', 'success');
+      } else {
+        await removeRecordKey(vaultConfirmAction.recordId);
+        await refreshVaultStatus();
+        showToast(`Key for record ${vaultConfirmAction.recordId.slice(0, 8)} removed from vault.`, 'success');
+      }
+      setVaultConfirmAction(null);
     } catch (err) {
-      showToast('Failed to remove key: ' + (err.message || 'Unknown error'), 'error');
+      const actionLabel = vaultConfirmAction.type === 'clear' ? 'clear vault' : 'remove key';
+      showToast(`Failed to ${actionLabel}: ` + (err.message || 'Unknown error'), 'error');
+    } finally {
+      setVaultBusy(false);
     }
   };
 
   useEffect(() => {
+    setRecordsLoaded(false);
     fetchRecords();
     fetchAccessRequests();
+    fetchAccessActivity();
+  }, [user?.id, fetchRecords, fetchAccessRequests, fetchAccessActivity]);
+
+  useEffect(() => {
+    if (activeTab !== 'records' && activeTab !== 'access') {
+      return undefined;
+    }
+    const timer = setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [activeTab]);
+
+  useEffect(() => {
+    if (activeTab !== 'records' && activeTab !== 'access') {
+      return undefined;
+    }
+    const syncTimer = setInterval(() => {
+      fetchRecords();
+      fetchAccessRequests();
+      fetchAccessActivity();
+    }, 15000);
+    return () => clearInterval(syncTimer);
+  }, [activeTab, fetchRecords, fetchAccessRequests, fetchAccessActivity]);
+
+  useEffect(() => {
+    if (activeTab === 'access') {
+      fetchAccessRequests();
+      fetchAccessActivity();
+    }
+  }, [activeTab, fetchAccessRequests, fetchAccessActivity]);
+
+  useEffect(() => {
     refreshVaultStatus();
-  }, [fetchRecords, fetchAccessRequests, refreshVaultStatus]);
+  }, [refreshVaultStatus]);
 
   const dismissWarning = () => {
     setShowKeyWarning(false);
@@ -132,24 +202,24 @@ export default function PatientDashboard() {
   const handleUploadSuccess = (uploadResult) => {
     showToast(`Record '${uploadResult.filename}' encrypted and uploaded.`, 'success');
     fetchRecords();
+    fetchAccessActivity();
     refreshVaultStatus();
   };
 
-  const calculateExpiryIso = (option = '24h') => {
-    const now = new Date();
-    if (option === '1h') now.setHours(now.getHours() + 1);
-    else if (option === '24h') now.setHours(now.getHours() + 24);
-    else if (option === '7d') now.setDate(now.getDate() + 7);
-    else if (option === '30d') now.setDate(now.getDate() + 30);
-    else now.setHours(now.getHours() + 24);
-    return now.toISOString();
+  const calculateExpiryIso = (option = '60m') => {
+    const MIN_MS = 60 * 1000;
+    const SAFETY_MARGIN_MS = 5 * 1000;
+    const durations = { '15m': 15 * MIN_MS, '30m': 30 * MIN_MS, '60m': 60 * MIN_MS };
+    const durationMs = durations[option] || (60 * MIN_MS);
+    const margin = (!durations[option] || option === '60m') ? SAFETY_MARGIN_MS : 0;
+    return new Date(Date.now() + durationMs - margin).toISOString();
   };
 
   const handleApproveAccess = async (reqItem) => {
     const reqId = reqItem.request_id;
     setApprovingRequestId(reqId);
     try {
-      const cryptoKey = await getRecordKey(reqItem.record_id);
+      const cryptoKey = await getRecordKey(reqItem.record_id, user?.id);
       if (!cryptoKey) {
         throw new Error('Record key not found in local browser vault. Please restore your vault from backup.');
       }
@@ -162,9 +232,18 @@ export default function PatientDashboard() {
         throw new Error('Doctor has not registered an RSA public key.');
       }
 
+      const localFingerprint = (await computeSpkiFingerprint(doctorKeyData.public_key)).toLowerCase();
+      const displayedFingerprint = (reqItem.doctor_fingerprint || '').toLowerCase();
+      if (displayedFingerprint && localFingerprint !== displayedFingerprint) {
+        throw new Error('Doctor public key fingerprint changed since this request was displayed. Refresh and re-verify the fingerprint before approving.');
+      }
+      if ((doctorKeyData.public_key_fingerprint || '').toLowerCase() !== localFingerprint) {
+        throw new Error('Doctor public key does not match its declared fingerprint. Approval aborted.');
+      }
+
       const wrappedKeyB64 = await wrapAesKeyWithSpki(rawBytes, doctorKeyData.public_key);
 
-      const chosenDuration = selectedExpiryMap[reqId] || '24h';
+      const chosenDuration = selectedExpiryMap[reqId] || '60m';
       const expiresAtIso = calculateExpiryIso(chosenDuration);
 
       await apiClient.post('/access/approve', {
@@ -172,11 +251,13 @@ export default function PatientDashboard() {
         doctor_id: reqItem.doctor_id,
         wrapped_key: wrappedKeyB64,
         expires_at: expiresAtIso,
-        request_id: reqId
+        request_id: reqId,
+        expected_fingerprint: localFingerprint
       });
 
-      showToast(`Access approved for ${reqItem.doctor_name || 'Doctor'} (${doctorKeyData.public_key_fingerprint.slice(0, 10)}...)`, 'success');
+      showToast(`Access approved for ${formatDoctorName(reqItem.doctor_name || 'Doctor')} (auto-disables after ${chosenDuration}).`, 'success');
       await fetchAccessRequests();
+      await fetchAccessActivity();
       await fetchRecords();
     } catch (err) {
       showToast(err.response?.data?.detail || err.message || 'Approval failed', 'error');
@@ -187,16 +268,18 @@ export default function PatientDashboard() {
 
   const handleConfirmRevoke = async () => {
     if (!confirmRevokeModal) return;
-    const { recordId, doctorId } = confirmRevokeModal;
+    const { recordId, doctorId, accessType } = confirmRevokeModal;
     setRevoking(true);
     try {
       await apiClient.post('/access/revoke', {
         record_id: recordId,
-        doctor_id: doctorId
+        doctor_id: doctorId,
+        ...(accessType ? { access_type: accessType } : {})
       });
       showToast('Access grant revoked immediately.', 'success');
       setConfirmRevokeModal(null);
       await fetchAccessRequests();
+      await fetchAccessActivity();
       await fetchRecords();
     } catch (err) {
       showToast(err.response?.data?.detail || err.message || 'Revocation failed', 'error');
@@ -207,24 +290,60 @@ export default function PatientDashboard() {
 
   const pendingRequests = accessRequests.filter((r) => r.status === 'pending');
 
-  const allActiveGrants = [];
-  records.forEach((rec) => {
-    const envelopes = rec.key_envelopes || [];
-    envelopes.forEach((env) => {
-      allActiveGrants.push({
-        record_id: rec.id || rec.record_id,
-        record_filename: rec.filename,
-        doctor_id: env.recipient_user_id,
-        doctor_fingerprint: env.recipient_key_fingerprint,
-        status: env.status,
-        expires_at: env.expires_at,
-        created_at: env.created_at,
-        blockchain_tx_hash: env.blockchain_tx_hash
+  const allActiveGrants = useMemo(() => {
+    if (accessActivity.grants && accessActivity.grants.length > 0) {
+      return accessActivity.grants;
+    }
+    const reqByKey = {};
+    accessRequests.forEach((req) => {
+      if (req.record_id && req.doctor_id && req.doctor_name) {
+        reqByKey[`${req.record_id}:${req.doctor_id}`] = req;
+      }
+    });
+    const fallbackList = [];
+    records.forEach((rec) => {
+      const recId = rec.id || rec.record_id;
+      (rec.key_envelopes || []).forEach((env) => {
+        const reqMeta = reqByKey[`${recId}:${env.recipient_user_id}`];
+        fallbackList.push({
+          grant_id: `std:${recId}:${env.recipient_user_id}`,
+          record_id: recId,
+          record_filename: rec.filename,
+          doctor_id: env.recipient_user_id,
+          doctor_name: env.recipient_name || reqMeta?.doctor_name || 'Doctor',
+          doctor_email: env.recipient_email || '',
+          specialization: env.recipient_specialization || reqMeta?.specialization,
+          hospital_affiliation: env.recipient_hospital || reqMeta?.hospital_affiliation,
+          doctor_fingerprint: env.recipient_key_fingerprint,
+          access_type: 'standard',
+          status: env.effective_status || env.status,
+          expires_at: env.expires_at,
+          expires_at_epoch: env.expires_at_epoch,
+          granted_at: env.created_at,
+          access_count: env.access_count || 0,
+          last_accessed_at: env.last_accessed_at,
+          blockchain_tx_hash: env.blockchain_tx_hash
+        });
       });
     });
-  });
+    return fallbackList;
+  }, [accessActivity.grants, accessRequests, records]);
 
-  const bentoMetrics = [
+  const isGrantActiveNow = (grant) => {
+    if (!grant || grant.status !== 'active') return false;
+    const expMs = parseExpiresAtMs(grant.expires_at_epoch ?? grant.expires_at);
+    return expMs === null || nowMs < expMs;
+  };
+
+  const filteredGrants = accessFilterRecordId
+    ? allActiveGrants.filter((g) => g.record_id === accessFilterRecordId)
+    : allActiveGrants;
+
+  const filteredAccessLogs = accessFilterRecordId
+    ? (accessActivity.access_logs || []).filter((l) => l.record_id === accessFilterRecordId)
+    : (accessActivity.access_logs || []);
+
+  const bentoCards = [
     {
       label: 'Total Encrypted Records',
       value: records.length,
@@ -234,8 +353,8 @@ export default function PatientDashboard() {
     },
     {
       label: 'Active Doctor Shares',
-      value: allActiveGrants.filter(g => g.status === 'active').length,
-      sublabel: 'Verified recipient envelopes',
+      value: allActiveGrants.filter((g) => isGrantActiveNow(g)).length,
+      sublabel: '60-min auto-expiring grants',
       icon: Shield,
       tone: 'primary'
     },
@@ -248,7 +367,7 @@ export default function PatientDashboard() {
     },
     {
       label: 'Key Vault Status',
-      value: `${vaultKeyCount} Keys`,
+      value: `${vaultKeyCount} ${vaultKeyCount === 1 ? 'Key' : 'Keys'}`,
       sublabel: 'IndexedDB medchain_vault',
       icon: KeyRound,
       tone: 'success',
@@ -259,172 +378,56 @@ export default function PatientDashboard() {
     }
   ];
 
+  const tabs = [
+    { id: 'records', label: 'Records Repository', icon: FileText },
+    {
+      id: 'access',
+      label: `Access & Doctor Activity${pendingRequests.length > 0 ? ` (${pendingRequests.length})` : ''}`,
+      icon: UserCheck
+    },
+    { id: 'cryptolab', label: 'Crypto & Audit Lab', icon: Cpu },
+    { id: 'vault', label: 'Key Vault & Backup', icon: KeyRound }
+  ];
+
   return (
-    <div>
+    <div className="dashboard-stack">
       {showKeyWarning && (
-        <div style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          padding: '12px 18px',
-          borderRadius: '10px',
-          background: 'rgba(217, 119, 6, 0.08)',
-          border: '1px solid rgba(217, 119, 6, 0.25)',
-          color: 'var(--warning-text)',
-          marginBottom: '20px',
-          fontSize: '0.875rem'
-        }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <AlertTriangle size={18} color="var(--warning)" />
+        <div className="key-warning-banner" role="region" aria-label="Key custody notice">
+          <div className="key-warning-content">
+            <AlertTriangle size={18} color="var(--warning)" style={{ flexShrink: 0 }} aria-hidden="true" />
             <span>
               <strong>Key Custody Notice:</strong> Your encryption keys are stored only in this browser. Export an encrypted backup or clearing site data will make your records unreadable.
             </span>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <div className="key-warning-actions">
             <button
-              className="btn btn-secondary"
-              style={{ padding: '4px 10px', fontSize: '0.75rem', borderColor: 'rgba(217, 119, 6, 0.4)' }}
+              type="button"
+              className="btn btn-secondary btn-sm"
+              style={{ borderColor: 'rgba(217, 119, 6, 0.4)' }}
               onClick={() => setShowBackupModal(true)}
             >
               Export Vault Backup
             </button>
-            <button className="btn-icon" onClick={dismissWarning} title="Dismiss notice for this session">
-              <X size={16} />
+            <button
+              type="button"
+              className="btn-icon"
+              onClick={dismissWarning}
+              title="Dismiss notice for this session"
+              aria-label="Dismiss key custody notice"
+            >
+              <X size={16} aria-hidden="true" />
             </button>
           </div>
         </div>
       )}
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '16px', marginBottom: '24px' }}>
-        {bentoMetrics.map((m, idx) => {
-          const Icon = m.icon;
-          return (
-            <div key={idx} className="card" style={{ padding: '18px 20px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
-              <div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '10px' }}>
-                  <span style={{ fontSize: '0.8125rem', color: 'var(--text-muted)', fontWeight: 500 }}>
-                    {m.label}
-                  </span>
-                  <div className={`icon-badge icon-badge-${m.tone}`}>
-                    <Icon size={18} />
-                  </div>
-                </div>
-                <div style={{ fontSize: '1.75rem', fontWeight: 700, color: 'var(--text)', fontVariantNumeric: 'tabular-nums', marginBottom: '4px' }}>
-                  {m.value}
-                </div>
-              </div>
+      <BentoMetrics cards={bentoCards} loading={loadingRecords && records.length === 0} />
 
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '6px' }}>
-                <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-                  {m.sublabel}
-                </span>
-                {m.action && (
-                  <button
-                    onClick={m.action.onClick}
-                    style={{
-                      background: 'none',
-                      border: 'none',
-                      color: 'var(--primary)',
-                      fontSize: '0.75rem',
-                      fontWeight: 600,
-                      cursor: 'pointer',
-                      padding: 0
-                    }}
-                  >
-                    {m.action.text} &rarr;
-                  </button>
-                )}
-              </div>
-            </div>
-          );
-        })}
-      </div>
-
-      <div style={{ display: 'flex', borderBottom: '1px solid var(--border)', marginBottom: '24px' }}>
-        <button
-          onClick={() => setActiveTab('records')}
-          style={{
-            padding: '12px 20px',
-            background: 'none',
-            border: 'none',
-            borderBottom: activeTab === 'records' ? '2px solid var(--primary)' : '2px solid transparent',
-            color: activeTab === 'records' ? 'var(--primary)' : 'var(--text-muted)',
-            fontWeight: 600,
-            fontSize: '0.875rem',
-            cursor: 'pointer',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '8px'
-          }}
-        >
-          <FileText size={16} />
-          <span>Records Repository</span>
-        </button>
-
-        <button
-          onClick={() => setActiveTab('access')}
-          style={{
-            padding: '12px 20px',
-            background: 'none',
-            border: 'none',
-            borderBottom: activeTab === 'access' ? '2px solid var(--primary)' : '2px solid transparent',
-            color: activeTab === 'access' ? 'var(--primary)' : 'var(--text-muted)',
-            fontWeight: 600,
-            fontSize: '0.875rem',
-            cursor: 'pointer',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '8px'
-          }}
-        >
-          <UserCheck size={16} />
-          <span>Access Requests {pendingRequests.length > 0 && `(${pendingRequests.length})`}</span>
-        </button>
-
-        <button
-          onClick={() => setActiveTab('cryptolab')}
-          style={{
-            padding: '12px 20px',
-            background: 'none',
-            border: 'none',
-            borderBottom: activeTab === 'cryptolab' ? '2px solid var(--primary)' : '2px solid transparent',
-            color: activeTab === 'cryptolab' ? 'var(--primary)' : 'var(--text-muted)',
-            fontWeight: 600,
-            fontSize: '0.875rem',
-            cursor: 'pointer',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '8px'
-          }}
-        >
-          <Cpu size={16} />
-          <span>Crypto & Audit Lab</span>
-        </button>
-
-        <button
-          onClick={() => setActiveTab('vault')}
-          style={{
-            padding: '12px 20px',
-            background: 'none',
-            border: 'none',
-            borderBottom: activeTab === 'vault' ? '2px solid var(--primary)' : '2px solid transparent',
-            color: activeTab === 'vault' ? 'var(--primary)' : 'var(--text-muted)',
-            fontWeight: 600,
-            fontSize: '0.875rem',
-            cursor: 'pointer',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '8px'
-          }}
-        >
-          <KeyRound size={16} />
-          <span>Key Vault & Backup</span>
-        </button>
-      </div>
+      <TabNav tabs={tabs} activeTab={activeTab} onChange={setActiveTab} />
 
       {activeTab === 'records' && (
-        <div>
+        <div className="dashboard-stack">
           <RecordUpload
             onUploadSuccess={handleUploadSuccess}
             onError={(msg) => showToast(msg, 'error')}
@@ -432,105 +435,145 @@ export default function PatientDashboard() {
 
           <RecordList
             records={records}
-            onRefresh={fetchRecords}
+            nowMs={nowMs}
+            onRefresh={() => {
+              fetchRecords();
+              fetchAccessActivity();
+            }}
             onOpenBackup={() => setShowBackupModal(true)}
             onInspectRecord={(rec) => setInspectRecord(rec)}
             onShareRecord={(rec) => setSharingRecord(rec)}
+            onViewDoctorAccess={(rec) => {
+              setAccessFilterRecordId(rec.id || rec.record_id || '');
+              setActiveTab('access');
+            }}
           />
         </div>
       )}
 
       {activeTab === 'access' && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
-          <div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
-              <h2 style={{ fontSize: '1.125rem', fontWeight: 600, color: 'var(--text, #0F172A)', margin: 0 }}>
-                Pending Doctor Access Requests
-              </h2>
+        <div className="dashboard-stack">
+          {accessFilterRecordId && (
+            <div className="detail-tile" style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
+              <div style={{ fontSize: '0.875rem', color: 'var(--text)' }}>
+                Filtering doctor access &amp; activity for record{' '}
+                <code className="mono-code">{accessFilterRecordId.slice(0, 8)}...</code>
+              </div>
               <button
-                onClick={fetchAccessRequests}
-                className="btn btn-secondary"
-                style={{ padding: '6px 12px', fontSize: '0.8125rem', display: 'flex', alignItems: 'center', gap: '6px' }}
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setAccessFilterRecordId('')}
               >
-                <RefreshCw size={14} className={loadingRequests ? 'spin' : ''} />
-                <span>Refresh Requests</span>
+                <X size={14} aria-hidden="true" />
+                <span>Show All Documents</span>
+              </button>
+            </div>
+          )}
+
+          <div>
+            <div className="section-header-row">
+              <div>
+                <h2 className="section-heading">Pending Doctor Access Requests</h2>
+                <p style={{ margin: '2px 0 0 0', fontSize: '0.8125rem', color: 'var(--text-muted)' }}>
+                  Approved access automatically expires and disables the document after at most 60 minutes.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  fetchAccessRequests();
+                  fetchAccessActivity();
+                }}
+                className="btn btn-secondary btn-sm"
+              >
+                <RefreshCw size={14} className={loadingRequests || loadingActivity ? 'spin' : ''} aria-hidden="true" />
+                <span>Refresh Activity</span>
               </button>
             </div>
 
             {loadingRequests ? (
-              <div className="card" style={{ padding: '36px', textAlign: 'center', color: 'var(--text-muted)' }}>
-                Loading access requests...
+              <div className="card">
+                <SkeletonTable rows={3} />
               </div>
             ) : pendingRequests.length === 0 ? (
-              <div className="card" style={{ padding: '32px', textAlign: 'center', color: 'var(--text-muted)' }}>
-                No pending access requests. Share your Record ID or QR code with your doctor to receive requests.
+              <div className="card">
+                <EmptyState
+                  icon={UserCheck}
+                  iconTone="primary"
+                  title="No pending access requests"
+                  description="Share your Record ID or QR code with your doctor to receive access requests."
+                />
               </div>
             ) : (
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: '16px' }}>
+              <div className="requests-cards-grid">
                 {pendingRequests.map((req) => {
                   const reqId = req.request_id;
                   const isApproving = approvingRequestId === reqId;
-                  const selectedDuration = selectedExpiryMap[reqId] || '24h';
+                  const selectedDuration = selectedExpiryMap[reqId] || '60m';
 
                   return (
-                    <div key={reqId} className="card" style={{ padding: '20px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
+                    <div key={reqId} className="card card-compact dashboard-stack" style={{ gap: '14px', marginBottom: 0 }}>
+                      <div className="workspace-header">
                         <div>
-                          <div style={{ fontWeight: 600, fontSize: '1rem', color: 'var(--text, #0F172A)' }}>
-                            {req.doctor_name || 'Dr. Specialist'}
+                          <div style={{ fontWeight: 600, fontSize: '1rem', color: 'var(--text)' }}>
+                            {formatDoctorName(req.doctor_name || 'Specialist')}
                           </div>
-                          <div style={{ fontSize: '0.8125rem', color: 'var(--text-muted, #475569)' }}>
-                            {req.specialization || 'Clinical Doctor'} · St. Jude Hospital
+                          <div style={{ fontSize: '0.8125rem', color: 'var(--text-muted)' }}>
+                            {req.specialization || 'Clinical Doctor'} · {req.hospital_affiliation || 'Affiliated Clinic'}
                           </div>
                         </div>
-                        <span className="badge badge-warning" style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                          <Clock size={12} />
+                        <span className="badge badge-warning">
+                          <Clock size={12} aria-hidden="true" />
                           <span>Pending Approval</span>
                         </span>
                       </div>
 
-                      <div style={{ padding: '10px 12px', borderRadius: '8px', background: 'var(--surface-muted)', fontSize: '0.8125rem', display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                        <div><strong>Target Record:</strong> {req.record_filename || 'Record'}</div>
-                        <div><strong>Reason:</strong> {req.reason || 'Clinical Consultation'}</div>
+                      <div className="detail-tile" style={{ gap: '6px' }}>
+                        <div style={{ fontSize: '0.8125rem' }}>
+                          <strong>Target Record:</strong> {req.record_filename || 'Record'}
+                        </div>
+                        <div style={{ fontSize: '0.8125rem' }}>
+                          <strong>Reason:</strong> {req.reason || 'Clinical Consultation'}
+                        </div>
                         {req.doctor_fingerprint && (
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginTop: '2px' }}>
-                            <span style={{ color: 'var(--text-muted)' }}>Key Fingerprint:</span>
-                            <code style={{ fontFamily: 'monospace', fontSize: '0.75rem', background: '#FFFFFF', padding: '2px 4px', borderRadius: '4px' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginTop: '2px', flexWrap: 'wrap' }}>
+                            <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                              SHA-256 Fingerprint (verify via out-of-band channel):
+                            </span>
+                            <code className="mono-code">
                               {req.doctor_fingerprint.slice(0, 16)}...
                             </code>
                           </div>
                         )}
                       </div>
 
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
+                      <div className="workspace-header">
                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                          <label style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-muted)' }}>
+                          <label htmlFor={`expiry-${reqId}`} className="form-label" style={{ margin: 0, color: 'var(--text-muted)', fontSize: '0.75rem' }}>
                             Duration:
                           </label>
                           <select
+                            id={`expiry-${reqId}`}
                             value={selectedDuration}
                             onChange={(e) => setSelectedExpiryMap({ ...selectedExpiryMap, [reqId]: e.target.value })}
                             className="form-input"
-                            style={{ padding: '4px 8px', fontSize: '0.75rem', width: 'auto' }}
+                            style={{ padding: '4px 10px', fontSize: '0.75rem', width: 'auto' }}
                           >
-                            <option value="1h">1 Hour</option>
-                            <option value="24h">24 Hours (Default)</option>
-                            <option value="7d">7 Days</option>
-                            <option value="30d">30 Days (Max)</option>
+                            <option value="15m">15 Minutes</option>
+                            <option value="30m">30 Minutes</option>
+                            <option value="60m">60 Minutes (Max · Auto-Disable)</option>
                           </select>
                         </div>
 
-                        <div style={{ display: 'flex', gap: '8px' }}>
-                          <button
-                            className="btn btn-primary"
-                            style={{ padding: '6px 14px', fontSize: '0.8125rem' }}
-                            onClick={() => handleApproveAccess(req)}
-                            disabled={isApproving}
-                          >
-                            <ShieldCheck size={14} />
-                            <span>{isApproving ? 'Wrapping Key...' : 'Approve Access'}</span>
-                          </button>
-                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          onClick={() => handleApproveAccess(req)}
+                          disabled={isApproving}
+                        >
+                          <ShieldCheck size={14} aria-hidden="true" />
+                          <span>{isApproving ? 'Wrapping Key...' : 'Approve Access'}</span>
+                        </button>
                       </div>
                     </div>
                   );
@@ -540,75 +583,127 @@ export default function PatientDashboard() {
           </div>
 
           <div>
-            <h2 style={{ fontSize: '1.125rem', fontWeight: 600, color: 'var(--text, #0F172A)', margin: '0 0 14px 0' }}>
-              Active & Past Access Grants
+            <h2 className="section-heading" style={{ marginBottom: '14px' }}>
+              Active &amp; Past Doctor Access Grants (60-Min Auto-Disable)
             </h2>
 
-            {allActiveGrants.length === 0 ? (
-              <div className="card" style={{ padding: '32px', textAlign: 'center', color: 'var(--text-muted)' }}>
-                No doctor recipient envelopes granted yet.
+            {loadingActivity && filteredGrants.length === 0 ? (
+              <div className="card">
+                <SkeletonTable rows={3} />
+              </div>
+            ) : filteredGrants.length === 0 ? (
+              <div className="card">
+                <EmptyState
+                  icon={Shield}
+                  iconTone="neutral"
+                  title="No active or past grants"
+                  description="No standard or emergency doctor grants have been created for your records yet."
+                />
               </div>
             ) : (
-              <div className="card" style={{ overflow: 'hidden' }}>
+              <div className="card card-flush">
                 <div className="table-responsive">
-                  <table className="table">
+                  <table className="data-table">
                     <thead>
                       <tr>
-                        <th>Record</th>
-                        <th>Doctor Fingerprint</th>
-                        <th>Status</th>
-                        <th>Expires At</th>
-                        <th style={{ textAlign: 'right' }}>Actions</th>
+                        <th scope="col">Document</th>
+                        <th scope="col">Doctor</th>
+                        <th scope="col">Mode</th>
+                        <th scope="col">Status</th>
+                        <th scope="col">Document Views</th>
+                        <th scope="col">Expires At</th>
+                        <th scope="col" style={{ textAlign: 'right' }}>Actions</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {allActiveGrants.map((grant, idx) => {
-                        const isExpired = grant.expires_at && new Date(grant.expires_at) <= new Date();
+                      {filteredGrants.map((grant) => {
+                        const expTarget = grant.expires_at_epoch ?? grant.expires_at;
+                        const expMs = parseExpiresAtMs(expTarget);
                         const isRevoked = grant.status === 'revoked';
+                        const isExpired = !isRevoked && (grant.status === 'expired' || (expMs !== null && nowMs >= expMs));
                         const isActive = grant.status === 'active' && !isExpired;
+                        const countdown = isActive ? formatRemainingCountdown(expTarget, nowMs) : null;
 
                         return (
-                          <tr key={idx}>
+                          <tr key={grant.grant_id || `${grant.record_id}:${grant.doctor_id}:${grant.access_type}`}>
                             <td>
                               <div style={{ fontWeight: 600, color: 'var(--text)' }}>
                                 {grant.record_filename || 'Record'}
                               </div>
-                              <code style={{ fontSize: '0.6875rem', fontFamily: 'monospace', color: 'var(--text-muted)' }}>
+                              <code style={{ fontSize: '0.7rem', fontFamily: 'var(--font-mono)', color: 'var(--text-muted)' }}>
                                 {grant.record_id.slice(0, 8)}...
                               </code>
                             </td>
                             <td>
-                              <code style={{ fontFamily: 'monospace', fontSize: '0.75rem', background: 'var(--surface-muted)', padding: '2px 6px', borderRadius: '4px' }}>
-                                {grant.doctor_fingerprint ? `${grant.doctor_fingerprint.slice(0, 14)}...` : 'N/A'}
-                              </code>
+                              <div style={{ fontWeight: 600, color: 'var(--text)' }}>
+                                {formatDoctorName(grant.doctor_name || 'Doctor')}
+                              </div>
+                              <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                                {grant.specialization || 'Clinician'}{grant.hospital_affiliation ? ` · ${grant.hospital_affiliation}` : ''}
+                              </div>
+                              {grant.doctor_email && (
+                                <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                                  {grant.doctor_email}
+                                </div>
+                              )}
+                              {grant.doctor_fingerprint && (
+                                <code className="mono-code" style={{ marginTop: '3px', display: 'inline-block' }}>
+                                  {grant.doctor_fingerprint.slice(0, 12)}...
+                                </code>
+                              )}
+                            </td>
+                            <td>
+                              {grant.access_type === 'emergency' ? (
+                                <span className="badge badge-danger">
+                                  <Siren size={12} aria-hidden="true" />
+                                  <span>Emergency ZKP</span>
+                                </span>
+                              ) : (
+                                <span className="badge badge-primary">
+                                  <ShieldCheck size={12} aria-hidden="true" />
+                                  <span>Standard</span>
+                                </span>
+                              )}
                             </td>
                             <td>
                               {isActive && (
-                                <span className="badge badge-success">Active</span>
+                                <span className="badge badge-success tabular-nums">
+                                  <Clock size={12} aria-hidden="true" />
+                                  <span>{countdown ? `Active · ${countdown} left` : 'Active'}</span>
+                                </span>
                               )}
-                              {isRevoked && (
-                                <span className="badge badge-danger">Revoked</span>
-                              )}
-                              {isExpired && !isRevoked && (
-                                <span className="badge badge-warning">Expired</span>
+                              {isRevoked && <span className="badge badge-danger">Revoked</span>}
+                              {isExpired && !isRevoked && <span className="badge badge-warning">Disabled (Expired)</span>}
+                            </td>
+                            <td style={{ fontSize: '0.8125rem', color: 'var(--text)' }}>
+                              <div style={{ fontWeight: 600 }}>
+                                {grant.access_count > 0 ? `${grant.access_count} ${grant.access_count === 1 ? 'access' : 'accesses'}` : 'Not opened yet'}
+                              </div>
+                              {grant.last_accessed_at && (
+                                <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                                  Last: {new Date(grant.last_accessed_at).toLocaleString()}
+                                </div>
                               )}
                             </td>
                             <td style={{ fontSize: '0.8125rem', color: 'var(--text-muted)' }}>
-                              {grant.expires_at ? new Date(grant.expires_at).toLocaleString() : 'N/A'}
+                              {expMs !== null ? new Date(expMs).toLocaleString() : 'N/A'}
                             </td>
                             <td style={{ textAlign: 'right' }}>
                               {isActive && (
                                 <button
-                                  className="btn btn-secondary"
-                                  style={{ padding: '4px 10px', fontSize: '0.75rem', color: 'var(--danger-text)', borderColor: 'var(--danger-text)' }}
-                                  onClick={() => setConfirmRevokeModal({
-                                    recordId: grant.record_id,
-                                    doctorId: grant.doctor_id,
-                                    doctorName: 'Doctor',
-                                    recordName: grant.record_filename
-                                  })}
+                                  type="button"
+                                  className="btn btn-danger-outline btn-sm"
+                                  onClick={() =>
+                                    setConfirmRevokeModal({
+                                      recordId: grant.record_id,
+                                      doctorId: grant.doctor_id,
+                                      accessType: grant.access_type,
+                                      doctorName: formatDoctorName(grant.doctor_name || 'Doctor'),
+                                      recordName: grant.record_filename
+                                    })
+                                  }
                                 >
-                                  <Ban size={12} />
+                                  <Ban size={12} aria-hidden="true" />
                                   <span>Revoke</span>
                                 </button>
                               )}
@@ -622,49 +717,142 @@ export default function PatientDashboard() {
               </div>
             )}
           </div>
+
+          <div>
+            <h2 className="section-heading" style={{ marginBottom: '14px' }}>
+              Document Access Log (Which Doctor Accessed Which Document)
+            </h2>
+
+            {loadingActivity && filteredAccessLogs.length === 0 ? (
+              <div className="card">
+                <SkeletonTable rows={3} />
+              </div>
+            ) : filteredAccessLogs.length === 0 ? (
+              <div className="card">
+                <EmptyState
+                  icon={Eye}
+                  iconTone="teal"
+                  title="No doctor document accesses recorded yet"
+                  description="Whenever an authorized or emergency doctor decrypts a document or runs AI analysis on it, the event appears here with the doctor identity and timestamp."
+                />
+              </div>
+            ) : (
+              <div className="card card-flush">
+                <div className="table-responsive">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Document Accessed</th>
+                        <th scope="col">Accessed By (Doctor)</th>
+                        <th scope="col">Action</th>
+                        <th scope="col">Access Mode</th>
+                        <th scope="col">Accessed At</th>
+                        <th scope="col">Current Access</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredAccessLogs.map((logItem) => {
+                        const expMs = parseExpiresAtMs(logItem.expires_at);
+                        const isRevoked = logItem.grant_status === 'revoked';
+                        const isExpired = !isRevoked && (logItem.grant_status === 'expired' || (expMs !== null && nowMs >= expMs));
+                        const isActive = logItem.grant_status === 'active' && !isExpired;
+                        const countdown = isActive ? formatRemainingCountdown(logItem.expires_at, nowMs) : null;
+
+                        return (
+                          <tr key={logItem.log_id}>
+                            <td>
+                              <div style={{ fontWeight: 600, color: 'var(--text)' }}>
+                                {logItem.record_filename || 'Clinical Record'}
+                              </div>
+                              <code style={{ fontSize: '0.7rem', fontFamily: 'var(--font-mono)', color: 'var(--text-muted)' }}>
+                                {logItem.record_id.slice(0, 8)}...
+                              </code>
+                            </td>
+                            <td>
+                              <div style={{ fontWeight: 600, color: 'var(--text)' }}>
+                                {formatDoctorName(logItem.doctor_name || 'Doctor')}
+                              </div>
+                              <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                                {logItem.specialization || 'Clinician'}{logItem.hospital_affiliation ? ` · ${logItem.hospital_affiliation}` : ''}
+                              </div>
+                              {logItem.doctor_email && (
+                                <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                                  {logItem.doctor_email}
+                                </div>
+                              )}
+                            </td>
+                            <td style={{ fontSize: '0.8125rem', fontWeight: 500, color: 'var(--text)' }}>
+                              {formatOperationLabel(logItem.operation)}
+                            </td>
+                            <td>
+                              {logItem.access_type === 'emergency' ? (
+                                <span className="badge badge-danger">Emergency ZKP</span>
+                              ) : (
+                                <span className="badge badge-primary">Standard Grant</span>
+                              )}
+                            </td>
+                            <td style={{ fontSize: '0.8125rem', color: 'var(--text-muted)' }}>
+                              {logItem.accessed_at ? new Date(logItem.accessed_at).toLocaleString() : 'N/A'}
+                            </td>
+                            <td>
+                              {isActive && (
+                                <span className="badge badge-success tabular-nums">
+                                  {countdown ? `Active · ${countdown} left` : 'Active'}
+                                </span>
+                              )}
+                              {isRevoked && <span className="badge badge-danger">Revoked</span>}
+                              {isExpired && !isRevoked && <span className="badge badge-warning">Disabled (Expired)</span>}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       )}
 
-      {activeTab === 'cryptolab' && (
-        <CryptoLabPanel />
-      )}
+      {activeTab === 'cryptolab' && <CryptoLabPanel />}
 
       {activeTab === 'vault' && (
         <div className="card">
-          <div className="card-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <div className="card-header">
             <div className="card-title">
-              <KeyRound size={20} color="var(--primary)" />
+              <KeyRound size={20} color="var(--primary)" aria-hidden="true" />
               <span>Browser IndexedDB Key Vault (medchain_vault)</span>
             </div>
 
-            <div style={{ display: 'flex', gap: '10px' }}>
-              <button className="btn btn-secondary" onClick={() => setShowBackupModal(true)}>
-                <Upload size={16} />
+            <div className="action-row">
+              <button type="button" className="btn btn-secondary" onClick={() => setShowBackupModal(true)}>
+                <Upload size={16} aria-hidden="true" />
                 <span>Restore Vault</span>
               </button>
-              <button className="btn btn-primary" onClick={() => setShowBackupModal(true)}>
-                <Download size={16} />
+              <button type="button" className="btn btn-primary" onClick={() => setShowBackupModal(true)}>
+                <Download size={16} aria-hidden="true" />
                 <span>Export Vault Backup</span>
               </button>
               {vaultKeys.length > 0 && (
                 <button
-                  className="btn btn-secondary"
-                  style={{ color: 'var(--danger-text)', borderColor: 'rgba(239, 68, 68, 0.3)' }}
+                  type="button"
+                  className="btn btn-danger-outline"
                   onClick={handleClearVault}
                 >
-                  <Trash2 size={16} />
+                  <Trash2 size={16} aria-hidden="true" />
                   <span>Clear Vault</span>
                 </button>
               )}
             </div>
           </div>
 
-          <div style={{ color: 'var(--text-muted)', fontSize: '0.875rem', lineHeight: 1.5, marginBottom: '20px' }}>
-            MedChain generates symmetric AES-256-GCM encryption keys client-side inside this browser's IndexedDB. Raw keys are never transmitted to the backend server. Use the encrypted backup option to create an off-line, passphrase-protected <code style={{ fontFamily: 'var(--font-mono)' }}>.medchain-vault.json</code> backup.
-          </div>
+          <p style={{ color: 'var(--text-muted)', fontSize: '0.875rem', lineHeight: 1.5, margin: '0 0 20px 0' }}>
+            MedChain generates symmetric AES-256-GCM encryption keys client-side inside this browser&apos;s IndexedDB. Raw keys are never transmitted to the backend server. Use the encrypted backup option to create an off-line, passphrase-protected <code className="mono-code">.medchain-vault.json</code> backup.
+          </p>
 
-          <div style={{ padding: '16px', borderRadius: '10px', background: 'var(--surface-muted)', border: '1px solid var(--border)', marginBottom: '20px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <div className="detail-tile" style={{ marginBottom: '20px' }}>
+            <div className="workspace-header">
               <div>
                 <div style={{ fontWeight: 600, color: 'var(--text)' }}>
                   Active Stored Keys: {vaultKeys.length}
@@ -673,37 +861,38 @@ export default function PatientDashboard() {
                   Keys bound to local patient health records
                 </div>
               </div>
-              <button className="btn btn-secondary" style={{ padding: '6px 12px', fontSize: '0.75rem' }} onClick={refreshVaultStatus}>
-                <RefreshCw size={14} />
+              <button type="button" className="btn btn-secondary btn-sm" onClick={refreshVaultStatus}>
+                <RefreshCw size={14} aria-hidden="true" />
                 <span>Refresh Status</span>
               </button>
             </div>
           </div>
 
           {vaultKeys.length === 0 ? (
-            <div style={{ textAlign: 'center', padding: '36px 20px', color: 'var(--text-muted)' }}>
-              No keys stored in local vault yet. Upload an encrypted record to populate your key store.
-            </div>
+            <EmptyState
+              icon={KeyRound}
+              iconTone="teal"
+              title="No keys stored in local vault yet"
+              description="Upload an encrypted record to populate your browser key store."
+            />
           ) : (
             <div className="table-responsive">
               <table className="data-table">
                 <thead>
                   <tr>
-                    <th>Record ID</th>
-                    <th>Storage Store</th>
-                    <th>Key Algorithm</th>
-                    <th>Key Type</th>
-                    <th>Created At</th>
-                    <th style={{ textAlign: 'right' }}>Actions</th>
+                    <th scope="col">Record ID</th>
+                    <th scope="col">Storage Store</th>
+                    <th scope="col">Key Algorithm</th>
+                    <th scope="col">Key Type</th>
+                    <th scope="col">Created At</th>
+                    <th scope="col" style={{ textAlign: 'right' }}>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
                   {vaultKeys.map((vk) => (
                     <tr key={vk.record_id}>
                       <td>
-                        <code style={{ fontFamily: 'var(--font-mono)', fontSize: '0.8125rem', background: 'var(--surface-muted)', padding: '2px 6px', borderRadius: '4px' }}>
-                          {vk.record_id}
-                        </code>
+                        <code className="mono-code">{vk.record_id}</code>
                       </td>
                       <td style={{ fontSize: '0.8125rem' }}>IndexedDB / record_keys</td>
                       <td style={{ fontSize: '0.8125rem' }}>AES-GCM-256</td>
@@ -713,12 +902,13 @@ export default function PatientDashboard() {
                       </td>
                       <td style={{ textAlign: 'right' }}>
                         <button
-                          className="btn-icon"
-                          style={{ color: 'var(--danger-text)' }}
+                          type="button"
+                          className="btn-icon-danger"
                           onClick={() => handleRemoveSingleKey(vk.record_id)}
                           title="Delete key from local vault"
+                          aria-label={`Delete key for record ${vk.record_id}`}
                         >
-                          <Trash2 size={15} />
+                          <Trash2 size={15} aria-hidden="true" />
                         </button>
                       </td>
                     </tr>
@@ -730,60 +920,40 @@ export default function PatientDashboard() {
         </div>
       )}
 
-      {confirmRevokeModal && (
-        <div className="modal-backdrop" onClick={() => setConfirmRevokeModal(null)} role="dialog" aria-modal="true">
-          <div className="modal-card" style={{ maxWidth: '480px' }} onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                <div
-                  style={{
-                    width: '36px',
-                    height: '36px',
-                    borderRadius: '8px',
-                    background: 'rgba(220, 38, 38, 0.1)',
-                    color: 'var(--danger-text, #B91C1C)',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center'
-                  }}
-                >
-                  <Ban size={20} />
-                </div>
-                <h2 style={{ fontSize: '1.125rem', fontWeight: 600, margin: 0, color: 'var(--text)' }}>
-                  Revoke Doctor Access?
-                </h2>
-              </div>
-              <button className="btn-icon" onClick={() => setConfirmRevokeModal(null)}>
-                <X size={20} />
-              </button>
-            </div>
-            <div style={{ padding: '20px 24px', fontSize: '0.875rem', color: 'var(--text, #0F172A)', lineHeight: 1.5 }}>
-              <p style={{ margin: '0 0 12px 0' }}>
-                You are revoking access for record <strong>{confirmRevokeModal.recordName || 'Clinical Record'}</strong>.
-              </p>
-              <p style={{ margin: 0, color: 'var(--danger-text, #B91C1C)', fontWeight: 500 }}>
-                The doctor will lose access immediately. Data they already opened cannot be recalled.
-              </p>
-            </div>
-            <div className="modal-footer" style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
-              <button className="btn btn-secondary" onClick={() => setConfirmRevokeModal(null)}>
-                Cancel
-              </button>
-              <button
-                className="btn btn-primary"
-                style={{ background: 'var(--danger, #DC2626)', borderColor: 'var(--danger, #DC2626)' }}
-                onClick={handleConfirmRevoke}
-                disabled={revoking}
-              >
-                {revoking ? 'Revoking...' : 'Confirm Revocation'}
-              </button>
-            </div>
-          </div>
+      <Modal
+        isOpen={Boolean(confirmRevokeModal)}
+        onClose={() => setConfirmRevokeModal(null)}
+        title="Revoke Doctor Access?"
+        titleId="revoke-modal-title"
+        icon={Ban}
+        iconTone="danger"
+        headerVariant="danger"
+        maxWidth="480px"
+        closeDisabled={revoking}
+        footer={
+          <>
+            <button type="button" className="btn btn-secondary" onClick={() => setConfirmRevokeModal(null)} disabled={revoking}>
+              Cancel
+            </button>
+            <button type="button" className="btn btn-danger" onClick={handleConfirmRevoke} disabled={revoking}>
+              {revoking ? 'Revoking...' : 'Confirm Revocation'}
+            </button>
+          </>
+        }
+      >
+        <div style={{ fontSize: '0.875rem', color: 'var(--text)', lineHeight: 1.5 }}>
+          <p style={{ margin: '0 0 12px 0' }}>
+            You are revoking <strong>{confirmRevokeModal?.doctorName || 'this doctor'}</strong>&apos;s access to record{' '}
+            <strong>{confirmRevokeModal?.recordName || 'Clinical Record'}</strong>.
+          </p>
+          <p style={{ margin: 0, color: 'var(--danger-text)', fontWeight: 500 }}>
+            The doctor will lose access immediately. Data they already opened cannot be recalled.
+          </p>
         </div>
-      )}
+      </Modal>
 
       <ShareRecordModal
-        isOpen={!!sharingRecord}
+        isOpen={Boolean(sharingRecord)}
         onClose={() => setSharingRecord(null)}
         record={sharingRecord}
       />
@@ -792,12 +962,29 @@ export default function PatientDashboard() {
         isOpen={showBackupModal}
         onClose={() => setShowBackupModal(false)}
         onVaultUpdated={refreshVaultStatus}
+        ownerId={user?.id ?? null}
+        ownedRecordIds={ownedRecordIds}
       />
 
       <RecordInspectorDrawer
         record={inspectRecord}
-        isOpen={!!inspectRecord}
+        isOpen={Boolean(inspectRecord)}
         onClose={() => setInspectRecord(null)}
+      />
+
+      <ConfirmModal
+        isOpen={Boolean(vaultConfirmAction)}
+        onClose={() => setVaultConfirmAction(null)}
+        onConfirm={executeVaultConfirm}
+        title={vaultConfirmAction?.type === 'clear' ? 'Clear Browser Key Vault' : 'Remove Record Key'}
+        message={
+          vaultConfirmAction?.type === 'clear'
+            ? 'Are you sure you want to clear your local Browser Key Vault? This deletes all AES keys stored in IndexedDB. Make sure you have exported a vault backup first.'
+            : `Permanently remove key for record ${vaultConfirmAction?.recordId?.slice(0, 8) || ''}... from browser vault?`
+        }
+        confirmLabel={vaultConfirmAction?.type === 'clear' ? 'Clear Key Vault' : 'Remove Key'}
+        variant="danger"
+        busy={vaultBusy}
       />
     </div>
   );

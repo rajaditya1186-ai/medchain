@@ -1,15 +1,17 @@
+import secrets
 import uuid
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, status, Response, Request
+from pymongo.errors import DuplicateKeyError
 from app.config import settings
 from app.database import get_database
 from app.models.user import (
     UserRegister,
     UserLogin,
     UserResponse,
-    UserProfileUpdate,
     SecurityPostureResponse
 )
+from app.routes.users import build_user_response
 from app.utils.security import (
     hash_password,
     verify_password,
@@ -22,13 +24,16 @@ from app.utils.security import (
     check_account_lockout,
     record_failed_login,
     reset_failed_logins,
+    check_ip_rate_limit,
     RoleChecker
 )
 
 router = APIRouter(tags=["auth"])
+_DUMMY_BCRYPT_HASH = hash_password(secrets.token_urlsafe(24))
 
 @router.post("/auth/register", status_code=status.HTTP_201_CREATED)
 def register(user_data: UserRegister, response: Response, request: Request):
+    check_ip_rate_limit(request, "register")
     valid_pwd, pwd_error = validate_password_strength(user_data.password, user_data.email)
     if not valid_pwd:
         log_security_event("register_failure", user_data.email, "failed", request, pwd_error or "")
@@ -67,9 +72,17 @@ def register(user_data: UserRegister, response: Response, request: Request):
         "public_key_registered_at": None,
         "failed_login_count": 0,
         "locked_until": None,
+        "token_version": 0,
         "created_at": now_iso
     }
-    db.users.insert_one(new_user)
+    try:
+        db.users.insert_one(new_user)
+    except DuplicateKeyError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A user with this email address already exists."
+        )
+
     log_security_event("register_success", email_clean, "success", request, f"Role: {user_data.role}")
 
     csrf_token = generate_csrf_token()
@@ -77,7 +90,8 @@ def register(user_data: UserRegister, response: Response, request: Request):
         "sub": user_id,
         "role": new_user["role"],
         "email": new_user["email"],
-        "name": new_user["name"]
+        "name": new_user["name"],
+        "tv": 0
     }
     access_token = create_access_token(data=token_data, csrf_token=csrf_token)
 
@@ -106,12 +120,12 @@ def register(user_data: UserRegister, response: Response, request: Request):
         "name": new_user["name"],
         "email": new_user["email"],
         "role": new_user["role"],
-        "csrf_token": csrf_token,
-        "access_token": access_token
+        "csrf_token": csrf_token
     }
 
 @router.post("/auth/login")
 def login(login_data: UserLogin, response: Response, request: Request):
+    check_ip_rate_limit(request, "login")
     db = get_database()
     email_clean = login_data.email.lower().strip()
 
@@ -127,6 +141,7 @@ def login(login_data: UserLogin, response: Response, request: Request):
     user = db.users.find_one({"email": email_clean})
 
     if not user:
+        verify_password(login_data.password, _DUMMY_BCRYPT_HASH)
         count = record_failed_login(email_clean, db, request)
         log_security_event("login_failure", email_clean, "failed", request, "Unknown email")
         if count >= settings.LOGIN_MAX_FAILURES:
@@ -161,7 +176,8 @@ def login(login_data: UserLogin, response: Response, request: Request):
         "sub": str(user["_id"]),
         "role": user["role"],
         "email": user["email"],
-        "name": user["name"]
+        "name": user["name"],
+        "tv": int(user.get("token_version", 0))
     }
     access_token = create_access_token(data=token_data, csrf_token=csrf_token)
 
@@ -193,13 +209,15 @@ def login(login_data: UserLogin, response: Response, request: Request):
         "date_of_birth": user.get("date_of_birth"),
         "blood_group": user.get("blood_group"),
         "public_key": user.get("public_key"),
-        "csrf_token": csrf_token,
-        "access_token": access_token
+        "public_key_fingerprint": user.get("public_key_fingerprint"),
+        "csrf_token": csrf_token
     }
 
-@router.post("/auth/logout", dependencies=[Depends(get_current_user), Depends(verify_csrf)])
-def logout(response: Response, request: Request):
-    log_security_event("logout", "session_ended", "success", request, "User logged out")
+@router.post("/auth/logout", dependencies=[Depends(verify_csrf)])
+def logout(response: Response, request: Request, current_user: dict = Depends(get_current_user)):
+    db = get_database()
+    db.users.update_one({"_id": current_user["_id"]}, {"$inc": {"token_version": 1}})
+    log_security_event("logout", "session_ended", "success", request, "User logged out and token version rotated")
     response.set_cookie(
         key="access_token",
         value="",
@@ -222,71 +240,12 @@ def logout(response: Response, request: Request):
 
 @router.get("/auth/me", response_model=UserResponse)
 def get_me(current_user: dict = Depends(get_current_user)):
-    return UserResponse(
-        id=str(current_user["_id"]),
-        name=current_user["name"],
-        email=current_user["email"],
-        role=current_user["role"],
-        specialization=current_user.get("specialization"),
-        license_number=current_user.get("license_number"),
-        hospital_affiliation=current_user.get("hospital_affiliation") or current_user.get("hospital_name"),
-        date_of_birth=current_user.get("date_of_birth") or current_user.get("dob"),
-        blood_group=current_user.get("blood_group"),
-        public_key=current_user.get("public_key"),
-        public_key_fingerprint=current_user.get("public_key_fingerprint"),
-        created_at=str(current_user.get("created_at", ""))
-    )
+    return build_user_response(current_user)
 
 @router.get("/auth/security-posture", response_model=SecurityPostureResponse)
 def get_security_posture(current_user: dict = Depends(get_current_user)):
-    return SecurityPostureResponse()
+    return SecurityPostureResponse.from_settings(settings)
 
 @router.get("/auth/doctor-only")
 def doctor_only_route(current_user: dict = Depends(RoleChecker(["doctor"]))):
     return {"detail": "Doctor access granted."}
-
-@router.put("/auth/profile", response_model=UserResponse, dependencies=[Depends(verify_csrf)])
-def update_profile(
-    profile_data: UserProfileUpdate,
-    current_user: dict = Depends(get_current_user)
-):
-    if current_user["role"] != "patient":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Forbidden: Only patients can edit their profile."
-        )
-
-    db = get_database()
-    updates = {}
-    if profile_data.name is not None and profile_data.name.strip():
-        updates["name"] = profile_data.name.strip()
-    if profile_data.phone is not None:
-        updates["phone"] = profile_data.phone.strip() if profile_data.phone else None
-    if profile_data.date_of_birth is not None or profile_data.dob is not None:
-        updates["date_of_birth"] = (profile_data.date_of_birth or profile_data.dob).strip()
-    if profile_data.gender is not None:
-        updates["gender"] = profile_data.gender.strip() if profile_data.gender else None
-    if profile_data.blood_group is not None:
-        updates["blood_group"] = profile_data.blood_group.strip() if profile_data.blood_group else None
-
-    if updates:
-        db.users.update_one({"_id": current_user["_id"]}, {"$set": updates})
-
-    updated_user = db.users.find_one({"_id": current_user["_id"]})
-    if not updated_user:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
-
-    return UserResponse(
-        id=str(updated_user["_id"]),
-        name=updated_user["name"],
-        email=updated_user["email"],
-        role=updated_user["role"],
-        specialization=updated_user.get("specialization"),
-        license_number=updated_user.get("license_number"),
-        hospital_affiliation=updated_user.get("hospital_affiliation"),
-        date_of_birth=updated_user.get("date_of_birth"),
-        blood_group=updated_user.get("blood_group"),
-        public_key=updated_user.get("public_key"),
-        public_key_fingerprint=updated_user.get("public_key_fingerprint"),
-        created_at=str(updated_user.get("created_at", ""))
-    )

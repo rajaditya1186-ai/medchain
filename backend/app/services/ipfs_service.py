@@ -1,13 +1,35 @@
+from collections import OrderedDict
+from datetime import datetime, timezone
 import hashlib
 import json
+import re
+import threading
+from typing import Dict, Any, Optional, List
 import base58
 import httpx
-from datetime import datetime, timezone
-from typing import Dict, Any, Optional, Tuple
 from app.config import settings
 from app.database import get_database
+from app.utils.logging_utils import get_logger
 
-_memory_ipfs_blobs: Dict[str, bytes] = {}
+logger = get_logger(__name__)
+
+_MEMORY_BLOB_LOCK = threading.Lock()
+_memory_ipfs_blobs: "OrderedDict[str, bytes]" = OrderedDict()
+_memory_ipfs_bytes = 0
+_CID_SAFE_RE = re.compile(r"^[A-Za-z0-9]{16,128}$")
+
+def is_valid_cid(cid: str) -> bool:
+    if not cid or not isinstance(cid, str) or not _CID_SAFE_RE.match(cid):
+        return False
+    if cid.startswith("Qm"):
+        try:
+            decode_cid_multihash(cid)
+            return True
+        except ValueError:
+            return False
+    if cid.startswith("bafy") or cid.startswith("bafk"):
+        return len(cid) >= 32
+    return False
 
 def decode_cid_multihash(cid: str) -> Dict[str, Any]:
     if not cid or not isinstance(cid, str):
@@ -45,8 +67,35 @@ def generate_local_cid(data_bytes: bytes) -> str:
     multihash = b"\x12\x20" + digest
     return base58.b58encode(multihash).decode("ascii")
 
+def _cache_memory_blob(cid: str, data_bytes: bytes) -> None:
+    global _memory_ipfs_bytes
+    max_entries = max(1, int(settings.IPFS_MEMORY_CACHE_MAX_ENTRIES))
+    max_bytes = max(1024, int(settings.IPFS_MEMORY_CACHE_MAX_BYTES))
+    with _MEMORY_BLOB_LOCK:
+        if cid in _memory_ipfs_blobs:
+            old_data = _memory_ipfs_blobs.pop(cid)
+            _memory_ipfs_bytes = max(0, _memory_ipfs_bytes - len(old_data))
+        if len(data_bytes) <= max_bytes:
+            _memory_ipfs_blobs[cid] = data_bytes
+            _memory_ipfs_bytes += len(data_bytes)
+            while _memory_ipfs_blobs and (
+                len(_memory_ipfs_blobs) > max_entries or _memory_ipfs_bytes > max_bytes
+            ):
+                _, evicted = _memory_ipfs_blobs.popitem(last=False)
+                _memory_ipfs_bytes = max(0, _memory_ipfs_bytes - len(evicted))
+
+def evict_local_blobs(cids: List[str]) -> None:
+    global _memory_ipfs_bytes
+    if not cids:
+        return
+    with _MEMORY_BLOB_LOCK:
+        for cid in cids:
+            if cid and cid in _memory_ipfs_blobs:
+                removed = _memory_ipfs_blobs.pop(cid)
+                _memory_ipfs_bytes = max(0, _memory_ipfs_bytes - len(removed))
+
 def store_local_blob(cid: str, data_bytes: bytes):
-    _memory_ipfs_blobs[cid] = data_bytes
+    _cache_memory_blob(cid, data_bytes)
     try:
         db = get_database()
         db.ipfs_blobs.update_one(
@@ -54,12 +103,14 @@ def store_local_blob(cid: str, data_bytes: bytes):
             {"$set": {"_id": cid, "data": data_bytes, "created_at": datetime.now(timezone.utc).isoformat()}},
             upsert=True
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Local IPFS cache persistence failed for CID %s: %s", cid, exc)
 
 def fetch_local_blob(cid: str) -> Optional[bytes]:
-    if cid in _memory_ipfs_blobs:
-        return _memory_ipfs_blobs[cid]
+    with _MEMORY_BLOB_LOCK:
+        if cid in _memory_ipfs_blobs:
+            _memory_ipfs_blobs.move_to_end(cid)
+            return _memory_ipfs_blobs[cid]
     try:
         db = get_database()
         doc = db.ipfs_blobs.find_one({"_id": cid})
@@ -67,10 +118,10 @@ def fetch_local_blob(cid: str) -> Optional[bytes]:
             data = doc["data"]
             if isinstance(data, str):
                 data = data.encode("utf-8")
-            _memory_ipfs_blobs[cid] = data
+            _cache_memory_blob(cid, data)
             return data
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Local IPFS cache lookup failed for CID %s: %s", cid, exc)
     return None
 
 def pin_package_to_ipfs(package_dict: Dict[str, Any], record_id: str) -> Dict[str, Any]:
@@ -97,7 +148,7 @@ def pin_package_to_ipfs(package_dict: Dict[str, Any], record_id: str) -> Dict[st
             }
             with httpx.Client(timeout=settings.IPFS_GATEWAY_TIMEOUT_SECONDS) as client:
                 res = client.post(
-                    "https://api.pinata.cloud/pinning/pinFileToIPFS",
+                    settings.PINATA_API_URL,
                     headers=headers,
                     files=files,
                     data=data
@@ -112,8 +163,18 @@ def pin_package_to_ipfs(package_dict: Dict[str, Any], record_id: str) -> Dict[st
                             "package_hash": package_hash,
                             "storage_backend": "pinata"
                         }
-        except Exception:
-            pass
+                logger.warning("Pinata pin returned status %s for record %s.", res.status_code, record_id)
+        except Exception as exc:
+            logger.warning("Pinata pin failed for record %s: %s", record_id, exc)
+
+    allow_fallback = settings.ALLOW_LOCAL_IPFS_FALLBACK
+    if allow_fallback is None:
+        allow_fallback = ((settings.ENVIRONMENT or "development").strip().lower() != "production")
+
+    if not allow_fallback:
+        raise RuntimeError(
+            "IPFS Pinata storage is required in production and is currently unavailable or unconfigured."
+        )
 
     local_cid = generate_local_cid(canonical_bytes)
     store_local_blob(local_cid, canonical_bytes)
@@ -124,6 +185,9 @@ def pin_package_to_ipfs(package_dict: Dict[str, Any], record_id: str) -> Dict[st
     }
 
 def fetch_package_by_cid(cid: str) -> bytes:
+    if not is_valid_cid(cid):
+        raise ValueError("Invalid IPFS CID format.")
+
     local_data = fetch_local_blob(cid)
     if local_data is not None:
         return local_data
@@ -137,8 +201,8 @@ def fetch_package_by_cid(cid: str) -> bytes:
                 if res.status_code == 200 and res.content:
                     store_local_blob(cid, res.content)
                     return res.content
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("IPFS gateway fetch failed for CID %s: %s", cid, exc)
 
     raise FileNotFoundError(f"Package with CID '{cid}' not found in local store or reachable IPFS gateway.")
 
@@ -148,10 +212,11 @@ def get_storage_stats() -> Dict[str, Any]:
     gateway_reachable = False
     if active_backend == "pinata" and settings.PINATA_GATEWAY_URL:
         try:
-            with httpx.Client(timeout=3.0) as client:
+            with httpx.Client(timeout=settings.IPFS_STATS_TIMEOUT_SECONDS) as client:
                 res = client.get(settings.PINATA_GATEWAY_URL.strip())
                 gateway_reachable = res.status_code in (200, 400, 404, 403)
-        except Exception:
+        except Exception as exc:
+            logger.warning("IPFS gateway health probe failed: %s", exc)
             gateway_reachable = False
     else:
         gateway_reachable = True
@@ -161,7 +226,8 @@ def get_storage_stats() -> Dict[str, Any]:
         db = get_database()
         pin_count = db.records.count_documents({"ipfs_cid": {"$ne": None}})
     except Exception:
-        pin_count = len(_memory_ipfs_blobs)
+        with _MEMORY_BLOB_LOCK:
+            pin_count = len(_memory_ipfs_blobs)
 
     return {
         "pin_count": pin_count,

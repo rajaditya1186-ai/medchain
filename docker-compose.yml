@@ -1,0 +1,74 @@
+services:
+  mongodb:
+    image: mongo:8.0
+    restart: unless-stopped
+    ports:
+      - "27017:27017"
+    volumes:
+      - medchain_mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  hardhat:
+    build:
+      context: .
+      dockerfile: blockchain/Dockerfile
+    profiles: ["blockchain"]
+    ports:
+      - "8545:8545"
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      args:
+        INSTALL_AI: ${INSTALL_AI:-false}
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-production}
+      MONGO_URI: mongodb://mongodb:27017
+      MONGO_DB_NAME: ${MONGO_DB_NAME:-medchain}
+      ALLOW_INMEMORY_DB_FALLBACK: "false"
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set JWT_SECRET_KEY in environment or .env before starting}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+      WEB3_PROVIDER_URI: ${WEB3_PROVIDER_URI:-http://hardhat:8545}
+      LEDGER_CONTRACT_ADDRESS: ${LEDGER_CONTRACT_ADDRESS:-}
+      RELAYER_PRIVATE_KEY: ${RELAYER_PRIVATE_KEY:-}
+      ETA_PUBLIC_KEY_PATH: zkp/build/eta_public_key.b64
+      ZKP_VERIFICATION_KEY_PATH: zkp/build/verification_key.json
+      ZKP_MERKLE_TREE_PATH: zkp/build/merkle_tree.json
+      ZKP_VERIFY_TIMEOUT_SECONDS: ${ZKP_VERIFY_TIMEOUT_SECONDS:-90.0}
+      PINATA_JWT: ${PINATA_JWT:-}
+      ALLOW_LOCAL_IPFS_FALLBACK: ${ALLOW_LOCAL_IPFS_FALLBACK:-false}
+      IPFS_LOCAL_STORAGE_DIR: /app/data/ipfs_storage
+    volumes:
+      - medchain_ipfs_data:/app/data/ipfs_storage
+    depends_on:
+      mongodb:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000}
+        VITE_ENABLE_DEMO_LOGIN: ${VITE_ENABLE_DEMO_LOGIN:-false}
+        VITE_ALLOW_DEMO_ETA_KEY: ${VITE_ALLOW_DEMO_ETA_KEY:-false}
+    restart: unless-stopped
+    ports:
+      - "5173:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  medchain_mongo_data:
+  medchain_ipfs_data:

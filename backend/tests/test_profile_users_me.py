@@ -250,3 +250,24 @@ def test_put_users_me_password_flow():
 
     login_new = client.post("/auth/login", json={"email": email, "password": "BrandNewPass#2026"})
     assert login_new.status_code == 200
+
+
+def test_profile_rejects_immutable_security_fields():
+    c = TestClient(app)
+    email = f"immut_{uuid.uuid4().hex[:8]}@example.com"
+    reg = c.post("/auth/register", json={
+        "name": "Immutable Tester",
+        "email": email,
+        "password": "ImmutablePass#2026",
+        "role": "patient"
+    })
+    assert reg.status_code == 201
+    csrf = c.cookies.get("csrf_token")
+    headers = {"X-CSRF-Token": csrf}
+
+    res_tv = c.put("/users/me", json={"token_version": 99}, headers=headers)
+    assert res_tv.status_code == 400
+
+    res_fp = c.put("/users/me", json={"public_key_fingerprint": "deadbeef"}, headers=headers)
+    assert res_fp.status_code == 400
+

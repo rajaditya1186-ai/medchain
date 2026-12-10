@@ -32,12 +32,13 @@ async function deriveVaultKey(passphrase, saltBytes) {
   );
 }
 
-export async function exportVaultBackup(passphrase) {
+export async function exportVaultBackup(passphrase, options = {}) {
   if (!passphrase || typeof passphrase !== 'string' || passphrase.length < 8) {
     throw new Error('Vault backup passphrase must be at least 8 characters.');
   }
 
-  const keyMap = await exportAllRecordKeys();
+  const { ownerId = null, ownedRecordIds = null } = options;
+  const keyMap = await exportAllRecordKeys(ownerId, ownedRecordIds);
   const keyCount = Object.keys(keyMap).length;
   const jsonBytes = new TextEncoder().encode(JSON.stringify(keyMap));
 
@@ -71,7 +72,7 @@ export async function exportVaultBackup(passphrase) {
   return backupPackage;
 }
 
-export async function restoreVaultBackup(backupPackageOrString, passphrase) {
+export async function restoreVaultBackup(backupPackageOrString, passphrase, options = {}) {
   if (!passphrase || typeof passphrase !== 'string') {
     throw new Error('Passphrase is required to restore the vault backup.');
   }
@@ -120,7 +121,8 @@ export async function restoreVaultBackup(backupPackageOrString, passphrase) {
   const decryptedJson = new TextDecoder().decode(decryptedBuffer);
   const keyMap = JSON.parse(decryptedJson);
 
-  const restoredCount = await importAllRecordKeys(keyMap);
+  const { ownerId = null } = options;
+  const restoredCount = await importAllRecordKeys(keyMap, ownerId);
   return {
     restoredCount,
     keyMap

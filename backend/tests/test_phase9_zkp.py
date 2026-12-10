@@ -15,8 +15,9 @@ from app.database import get_database
 from app.config import settings
 
 def run_proof_generator(record_id: str, doctor_id: str, cred_idx: int = 0, out_path: str = None) -> Dict[str, Any]:
+    import tempfile
     if not out_path:
-        out_path = os.path.abspath(f"zkp/build/temp_proof_{uuid.uuid4().hex[:8]}.json")
+        out_path = os.path.join(tempfile.gettempdir(), f"temp_proof_{uuid.uuid4().hex[:8]}.json")
     cmd = ["node", "zkp/scripts/prove.js", record_id, doctor_id, str(cred_idx), out_path]
     res = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
     if res.returncode != 0:
@@ -388,7 +389,7 @@ def test_p9_t07_binding_mismatch_record_or_doctor_id_returns_403():
         headers={"X-CSRF-Token": d_csrf}
     )
     assert res_wrong_rec.status_code == 403
-    assert "Record ID binding mismatch" in res_wrong_rec.text
+    assert "Target binding mismatch" in res_wrong_rec.text
 
     proof_for_other_doc = run_proof_generator(rec_id_a, other_doc_id, cred_idx=0)
     res_wrong_doc = d_client.post(
@@ -474,3 +475,205 @@ def test_p9_t09_nonexistent_record_returns_403_not_404():
         f"SEC-24 violation: expected 403 for nonexistent record, got {res.status_code}. "
         "Returning 404 would reveal to an authenticated caller that the record ID does not exist."
     )
+
+
+def test_p9_zkp_endpoints_require_auth_and_role():
+    import uuid
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    anon = TestClient(app)
+    assert anon.get("/zkp/merkle-root").status_code == 401
+    assert anon.get("/zkp/eta-public-key").status_code == 401
+
+    patient = TestClient(app)
+    p_reg = patient.post("/auth/register", json={
+        "name": "ZKP Auth Patient",
+        "email": f"zkp_pat_{uuid.uuid4().hex[:8]}@example.com",
+        "password": "ZkpPatPass#2026",
+        "role": "patient",
+    })
+    assert p_reg.status_code == 201
+    assert patient.get("/zkp/merkle-root").status_code == 403
+    assert patient.get("/zkp/eta-public-key").status_code == 200
+
+    doctor = TestClient(app)
+    d_reg = doctor.post("/auth/register", json={
+        "name": "ZKP Auth Doctor",
+        "email": f"zkp_doc_{uuid.uuid4().hex[:8]}@example.com",
+        "password": "ZkpDocPass#2026",
+        "role": "doctor",
+    })
+    assert d_reg.status_code == 201
+    assert doctor.get("/zkp/merkle-root").status_code == 200
+    assert doctor.get("/zkp/eta-public-key").status_code == 200
+
+    assert anon.post("/zkp/emergency-access/patient", json={
+        "patient_identifier": "missing@example.com",
+        "proof": {},
+        "public_signals": []
+    }).status_code == 401
+
+    p_csrf_cookie = patient.cookies.get("medchain_csrf", "")
+    p_denied = patient.post(
+        "/zkp/emergency-access/patient",
+        json={
+            "patient_identifier": "missing@example.com",
+            "proof": {},
+            "public_signals": []
+        },
+        headers={"X-CSRF-Token": p_csrf_cookie}
+    )
+    assert p_denied.status_code == 403
+
+
+def test_p9_t10_full_patient_emergency_unlocks_all_records_and_triage():
+    import base64
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding as asym_padding
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    p_client, p_csrf, p_id = create_client_and_user("patient")
+    other_client, other_csrf, _ = create_client_and_user("patient")
+    d_client, d_csrf, d_id = create_client_and_user("doctor")
+
+    db = get_database()
+    db.users.update_one(
+        {"_id": p_id},
+        {
+            "$set": {
+                "blood_group": "O-",
+                "known_allergies": "Penicillin",
+                "emergency_contact_name": "Alex Triage",
+                "emergency_contact_phone": "+1-555-0199"
+            }
+        }
+    )
+
+    p_email = p_client.get("/auth/me").json()["email"]
+    rec_1 = str(uuid.uuid4())
+    rec_2 = str(uuid.uuid4())
+    rec_other = str(uuid.uuid4())
+    payload_1 = b"%PDF-1.4 Patient Record One Emergency Full Access"
+    payload_2 = b"%PDF-1.4 Patient Record Two Emergency Full Access"
+    create_encrypted_record_with_eta(p_client, p_csrf, rec_1, payload_1)
+    create_encrypted_record_with_eta(p_client, p_csrf, rec_2, payload_2)
+    create_encrypted_record_with_eta(other_client, other_csrf, rec_other, b"%PDF-1.4 Other Patient Secret")
+
+    proof_data = run_proof_generator(f"patient-full:{p_email.lower()}", d_id, cred_idx=0)
+    res = d_client.post(
+        "/zkp/emergency-access/patient",
+        json={
+            "patient_identifier": p_email,
+            "proof": proof_data["proof"],
+            "public_signals": proof_data["publicSignals"],
+            "reason": "Acute Trauma Resuscitation"
+        },
+        headers={"X-CSRF-Token": d_csrf}
+    )
+    assert res.status_code == 200, f"Full patient emergency access failed: {res.text}"
+    body = res.json()
+    assert body["status"] == "granted"
+    assert body["patient_id"] == p_id
+    assert body["blood_group"] == "O-"
+    assert body["known_allergies"] == "Penicillin"
+    assert body["emergency_contact_name"] == "Alex Triage"
+    assert body["emergency_contact_phone"] == "+1-555-0199"
+    assert body["records_granted"] == 2
+    assert set(body["record_ids"]) == {rec_1, rec_2}
+
+    listed = d_client.get("/records").json()
+    listed_by_id = {item["record_id"]: item for item in listed}
+    assert rec_1 in listed_by_id and rec_2 in listed_by_id
+    assert rec_other not in listed_by_id
+    assert listed_by_id[rec_1]["access_type"] == "emergency"
+    assert listed_by_id[rec_2]["access_type"] == "emergency"
+    assert listed_by_id[rec_1]["grant_expires_at"] is not None
+
+    with open("zkp/build/eta_private_key.pem", "rb") as f:
+        eta_priv = serialization.load_pem_private_key(f.read(), password=None)
+
+    for rec_id, expected_plain in [(rec_1, payload_1), (rec_2, payload_2)]:
+        pkg_res = d_client.get(f"/records/{rec_id}/package")
+        assert pkg_res.status_code == 200
+        pkg_data = pkg_res.json()
+        wrapped_b64 = pkg_data["envelope"]["wrapped_key"]
+        aes_key = eta_priv.decrypt(
+            base64.b64decode(wrapped_b64),
+            asym_padding.OAEP(
+                mgf=asym_padding.MGF1(algorithm=hashes.SHA256()),
+                algorithm=hashes.SHA256(),
+                label=None
+            )
+        )
+        aesgcm = AESGCM(aes_key)
+        decrypted = aesgcm.decrypt(
+            base64.b64decode(pkg_data["package"]["iv"]),
+            base64.b64decode(pkg_data["package"]["ciphertext"]),
+            rec_id.encode("utf-8")
+        )
+        assert decrypted == expected_plain
+
+    proof_by_record = run_proof_generator(f"patient-full:{rec_1.lower()}", d_id, cred_idx=1)
+    res_by_rec = d_client.post(
+        "/zkp/emergency-access/patient",
+        json={
+            "patient_identifier": rec_1,
+            "proof": proof_by_record["proof"],
+            "public_signals": proof_by_record["publicSignals"],
+            "reason": "Unconscious Patient Triage"
+        },
+        headers={"X-CSRF-Token": d_csrf}
+    )
+    assert res_by_rec.status_code == 200
+    assert res_by_rec.json()["patient_id"] == p_id
+
+
+def test_p9_t11_full_patient_emergency_nullifier_replay_returns_403():
+    p_client, p_csrf, _ = create_client_and_user("patient")
+    d_client, d_csrf, d_id = create_client_and_user("doctor")
+
+    rec_id = str(uuid.uuid4())
+    create_encrypted_record_with_eta(p_client, p_csrf, rec_id, b"%PDF-1.4 Patient Replay Content")
+    p_email = p_client.get("/auth/me").json()["email"]
+
+    proof_data = run_proof_generator(f"patient-full:{p_email.lower()}", d_id, cred_idx=0)
+    res1 = d_client.post(
+        "/zkp/emergency-access/patient",
+        json={
+            "patient_identifier": p_email,
+            "proof": proof_data["proof"],
+            "public_signals": proof_data["publicSignals"]
+        },
+        headers={"X-CSRF-Token": d_csrf}
+    )
+    assert res1.status_code == 200
+
+    res2 = d_client.post(
+        "/zkp/emergency-access/patient",
+        json={
+            "patient_identifier": p_email,
+            "proof": proof_data["proof"],
+            "public_signals": proof_data["publicSignals"]
+        },
+        headers={"X-CSRF-Token": d_csrf}
+    )
+    assert res2.status_code == 403
+    assert "Nullifier reused" in res2.text
+
+
+def test_p9_t12_nonexistent_patient_emergency_returns_403_not_404():
+    d_client, d_csrf, d_id = create_client_and_user("doctor")
+    missing_ident = f"missing_{uuid.uuid4().hex[:8]}@example.com"
+    proof_data = run_proof_generator(f"patient-full:{missing_ident}", d_id, cred_idx=0)
+
+    res = d_client.post(
+        "/zkp/emergency-access/patient",
+        json={
+            "patient_identifier": missing_ident,
+            "proof": proof_data["proof"],
+            "public_signals": proof_data["publicSignals"]
+        },
+        headers={"X-CSRF-Token": d_csrf}
+    )
+    assert res.status_code == 403

@@ -65,11 +65,10 @@ export function AuthProvider({ children }) {
     try {
       await apiClient.post('/auth/logout');
     } catch (err) {
-      console.error(err);
     } finally {
       if (typeof sessionStorage !== 'undefined') {
         sessionStorage.removeItem('medchain_csrf');
-        sessionStorage.removeItem('medchain_token');
+        sessionStorage.removeItem('medchain_eta_private_key');
       }
       setUser(null);
     }

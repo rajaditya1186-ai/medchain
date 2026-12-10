@@ -22,16 +22,17 @@ import {
   Building2,
   Award,
   Lock,
-  Clock,
   Stethoscope,
   UserCheck,
   Sparkles,
   Droplet
 } from 'lucide-react';
+import { AlertBanner, SkeletonTable, ConfirmModal } from '../components/ui';
 
-export default function Profile({ onNavigateBack }) {
+export default function Profile() {
   const { user: authUser, updateProfileState, logout } = useAuth();
   const { showToast } = useToast();
+  const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
 
   const [profileData, setProfileData] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -99,7 +100,8 @@ export default function Profile({ onNavigateBack }) {
         specialization: data.specialization || '',
         license_number: data.license_number || '',
         hospital_or_clinic: data.hospital_or_clinic || data.hospital_affiliation || '',
-        years_of_experience: data.years_of_experience !== null && data.years_of_experience !== undefined ? String(data.years_of_experience) : '',
+        years_of_experience:
+          data.years_of_experience !== null && data.years_of_experience !== undefined ? String(data.years_of_experience) : '',
         bio: data.bio || ''
       });
     } catch (err) {
@@ -117,7 +119,10 @@ export default function Profile({ onNavigateBack }) {
           specialization: authUser.specialization || '',
           license_number: authUser.license_number || '',
           hospital_or_clinic: authUser.hospital_or_clinic || authUser.hospital_affiliation || '',
-          years_of_experience: authUser.years_of_experience !== null && authUser.years_of_experience !== undefined ? String(authUser.years_of_experience) : '',
+          years_of_experience:
+            authUser.years_of_experience !== null && authUser.years_of_experience !== undefined
+              ? String(authUser.years_of_experience)
+              : '',
           bio: authUser.bio || ''
         });
       } else {
@@ -151,7 +156,10 @@ export default function Profile({ onNavigateBack }) {
       if (formData.specialization !== (profileData.specialization || '')) return true;
       if (formData.license_number !== (profileData.license_number || '')) return true;
       if (formData.hospital_or_clinic !== (profileData.hospital_or_clinic || profileData.hospital_affiliation || '')) return true;
-      const initialYoe = profileData.years_of_experience !== null && profileData.years_of_experience !== undefined ? String(profileData.years_of_experience) : '';
+      const initialYoe =
+        profileData.years_of_experience !== null && profileData.years_of_experience !== undefined
+          ? String(profileData.years_of_experience)
+          : '';
       if (formData.years_of_experience !== initialYoe) return true;
       if (formData.bio !== (profileData.bio || '')) return true;
     }
@@ -179,11 +187,7 @@ export default function Profile({ onNavigateBack }) {
     }
   };
 
-  const handleCancelEdit = () => {
-    if (isDirty) {
-      const confirmDiscard = window.confirm('You have unsaved changes. Discard modifications and revert to saved profile?');
-      if (!confirmDiscard) return;
-    }
+  const resetProfileForm = () => {
     if (profileData) {
       setFormData({
         name: profileData.name || '',
@@ -197,12 +201,23 @@ export default function Profile({ onNavigateBack }) {
         specialization: profileData.specialization || '',
         license_number: profileData.license_number || '',
         hospital_or_clinic: profileData.hospital_or_clinic || profileData.hospital_affiliation || '',
-        years_of_experience: profileData.years_of_experience !== null && profileData.years_of_experience !== undefined ? String(profileData.years_of_experience) : '',
+        years_of_experience:
+          profileData.years_of_experience !== null && profileData.years_of_experience !== undefined
+            ? String(profileData.years_of_experience)
+            : '',
         bio: profileData.bio || ''
       });
     }
     setSaveError(null);
     setIsEditing(false);
+  };
+
+  const handleCancelEdit = () => {
+    if (isDirty) {
+      setConfirmDiscardOpen(true);
+      return;
+    }
+    resetProfileForm();
   };
 
   const handleSaveProfile = async (e) => {
@@ -218,7 +233,7 @@ export default function Profile({ onNavigateBack }) {
 
     if (isDoctor && formData.years_of_experience !== '') {
       const yoeNum = Number(formData.years_of_experience);
-      if (isNaN(yoeNum) || yoeNum < 0 || yoeNum > 70) {
+      if (Number.isNaN(yoeNum) || yoeNum < 0 || yoeNum > 70) {
         setSaveError('Years of Experience must be an integer between 0 and 70.');
         return;
       }
@@ -227,33 +242,30 @@ export default function Profile({ onNavigateBack }) {
     setSaving(true);
     setSaveError(null);
 
+    // Send empty strings (not null) for cleared fields: the API treats null as
+    // "leave unchanged" and "" as "clear this field".
     const payload = {
       name: formData.name.trim(),
-      phone: formData.phone.trim() || null
+      phone: formData.phone.trim()
     };
 
     if (!isDoctor) {
-      payload.date_of_birth = formData.date_of_birth.trim() || null;
-      payload.gender = formData.gender.trim() || null;
-      payload.blood_group = formData.blood_group.trim() || null;
-      payload.emergency_contact_name = formData.emergency_contact_name.trim() || null;
-      payload.emergency_contact_phone = formData.emergency_contact_phone.trim() || null;
-      payload.known_allergies = formData.known_allergies.trim() || null;
+      payload.date_of_birth = formData.date_of_birth.trim();
+      payload.gender = formData.gender.trim();
+      payload.blood_group = formData.blood_group.trim();
+      payload.emergency_contact_name = formData.emergency_contact_name.trim();
+      payload.emergency_contact_phone = formData.emergency_contact_phone.trim();
+      payload.known_allergies = formData.known_allergies.trim();
     } else {
-      payload.specialization = formData.specialization.trim() || null;
-      payload.license_number = formData.license_number.trim() || null;
-      payload.hospital_or_clinic = formData.hospital_or_clinic.trim() || null;
+      payload.specialization = formData.specialization.trim();
+      payload.license_number = formData.license_number.trim();
+      payload.hospital_or_clinic = formData.hospital_or_clinic.trim();
       payload.years_of_experience = formData.years_of_experience !== '' ? Number(formData.years_of_experience) : null;
-      payload.bio = formData.bio.trim() || null;
+      payload.bio = formData.bio.trim();
     }
 
     try {
-      let updated;
-      try {
-        updated = await apiClient.put('/users/me', payload);
-      } catch (err1) {
-        updated = await apiClient.put('/auth/profile', payload);
-      }
+      const updated = await apiClient.put('/users/me', payload);
       setProfileData(updated);
       setIsEditing(false);
       showToast('Profile updated successfully', 'success');
@@ -326,86 +338,72 @@ export default function Profile({ onNavigateBack }) {
 
   if (loading) {
     return (
-      <div style={{ maxWidth: '960px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '24px' }}>
-        <div className="card" style={{ padding: '32px', display: 'flex', alignItems: 'center', gap: '20px' }}>
-          <div className="spinner" style={{ width: '48px', height: '48px', borderWidth: '4px' }}></div>
-          <div>
-            <div style={{ fontSize: '1.25rem', fontWeight: 700, color: 'var(--text)' }}>Loading Profile Information...</div>
-            <div style={{ fontSize: '0.875rem', color: 'var(--text-muted)', marginTop: '4px' }}>
-              Fetching verified attributes from server...
-            </div>
-          </div>
-        </div>
+      <div className="dashboard-stack" style={{ maxWidth: '1020px', margin: '0 auto' }}>
+        <SkeletonTable rows={3} />
       </div>
     );
   }
 
   if (fetchError && !profileData) {
     return (
-      <div style={{ maxWidth: '960px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '24px' }}>
-        <div className="card" style={{ padding: '32px', textAlign: 'center' }}>
-          <AlertTriangle size={36} color="var(--danger)" style={{ margin: '0 auto 16px auto' }} />
-          <h3 style={{ fontSize: '1.25rem', fontWeight: 700, color: 'var(--text)', marginBottom: '8px' }}>
-            Unable to Load Profile
-          </h3>
-          <p style={{ color: 'var(--text-muted)', marginBottom: '20px' }}>{fetchError}</p>
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={fetchProfile}
-            style={{ margin: '0 auto', gap: '8px' }}
-          >
-            <RefreshCw size={16} />
-            <span>Retry Connection</span>
-          </button>
-        </div>
+      <div className="dashboard-stack" style={{ maxWidth: '1020px', margin: '0 auto' }}>
+        <AlertBanner
+          variant="danger"
+          title="Unable to Load Profile"
+          action={
+            <button type="button" className="btn btn-primary btn-sm" onClick={fetchProfile}>
+              <RefreshCw size={14} aria-hidden="true" />
+              <span>Retry Connection</span>
+            </button>
+          }
+        >
+          {fetchError}
+        </AlertBanner>
       </div>
     );
   }
 
   return (
-    <div style={{ maxWidth: '1020px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '24px', paddingBottom: '48px' }}>
-      
-      <div className="card" style={{ padding: '16px 20px', background: 'var(--teal-light)', border: '1px solid var(--teal)', display: 'flex', alignItems: 'center', gap: '14px', borderRadius: '12px' }}>
-        <Shield size={22} color="var(--teal)" style={{ flexShrink: 0 }} />
-        <div style={{ fontSize: '0.875rem', color: 'var(--teal-text)', lineHeight: 1.5 }}>
-          <strong>Academic Prototype Notice:</strong> Not certified clinical software. All patient data, vitals, and physician attributes shown in this view must be synthetic only.
-        </div>
-      </div>
+    <div className="dashboard-stack" style={{ maxWidth: '1020px', margin: '0 auto', paddingBottom: '48px' }}>
+      <AlertBanner variant="teal" icon={Shield} role="note" title="Academic Prototype Notice">
+        Not certified clinical software. All patient data, vitals, and physician attributes shown in this view must be synthetic only.
+      </AlertBanner>
 
-      <div className="card" style={{ padding: '28px', position: 'relative', overflow: 'hidden' }}>
-        <div style={{ display: 'flex', flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '20px' }}>
-          
-          <div style={{ display: 'flex', alignItems: 'center', gap: '20px' }}>
-            <div style={{
-              width: '76px',
-              height: '76px',
-              borderRadius: '50%',
-              background: isDoctor
-                ? 'linear-gradient(135deg, #0D9488 0%, #0F766E 100%)'
-                : 'linear-gradient(135deg, #2563EB 0%, #1D4ED8 100%)',
-              color: 'white',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              fontSize: '2rem',
-              fontWeight: 700,
-              flexShrink: 0,
-              boxShadow: '0 4px 12px rgba(15, 23, 42, 0.15)'
-            }}>
+      <div className="card" style={{ marginBottom: 0 }}>
+        <div className="workspace-header" style={{ gap: '20px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '20px', flexWrap: 'wrap' }}>
+            <div
+              aria-hidden="true"
+              style={{
+                width: '72px',
+                height: '72px',
+                borderRadius: '50%',
+                background: isDoctor
+                  ? 'linear-gradient(135deg, var(--teal) 0%, var(--teal-hover) 100%)'
+                  : 'linear-gradient(135deg, var(--primary) 0%, var(--primary-hover) 100%)',
+                color: '#FFFFFF',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                fontSize: '1.875rem',
+                fontWeight: 700,
+                flexShrink: 0,
+                boxShadow: 'var(--shadow-sm)'
+              }}
+            >
               {profileData?.name ? profileData.name[0].toUpperCase() : 'U'}
             </div>
 
             <div>
               <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                <h1 style={{ fontSize: '1.625rem', fontWeight: 700, color: 'var(--text)', margin: 0 }}>
+                <h1 className="workspace-heading" style={{ fontSize: '1.5rem' }}>
                   {profileData?.name || 'Unnamed User'}
                 </h1>
-                <span className={`badge ${isDoctor ? 'badge-primary' : 'badge-teal'}`} style={{ textTransform: 'capitalize', fontSize: '0.8125rem' }}>
+                <span className={`badge ${isDoctor ? 'badge-primary' : 'badge-teal'}`} style={{ textTransform: 'capitalize' }}>
                   {profileData?.role}
                 </span>
                 {isDoctor && (
-                  <span className="badge badge-warning" style={{ fontSize: '0.75rem' }} title="Academic prototype verification authority">
+                  <span className="badge badge-warning" title="Academic prototype verification authority">
                     {profileData?.verification_status || 'unverified'}
                   </span>
                 )}
@@ -413,38 +411,36 @@ export default function Profile({ onNavigateBack }) {
 
               <div style={{ display: 'flex', alignItems: 'center', gap: '18px', marginTop: '8px', color: 'var(--text-muted)', fontSize: '0.875rem', flexWrap: 'wrap' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                  <Mail size={15} />
+                  <Mail size={15} aria-hidden="true" />
                   <span>{profileData?.email}</span>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                  <Calendar size={15} />
+                  <Calendar size={15} aria-hidden="true" />
                   <span>Member since {memberSinceFormatted}</span>
                 </div>
               </div>
             </div>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+          <div className="action-row">
             {!isEditing ? (
               <button
                 type="button"
                 className="btn btn-primary"
                 onClick={() => setIsEditing(true)}
-                style={{ gap: '8px', height: '40px', padding: '0 18px' }}
               >
-                <Edit2 size={16} />
+                <Edit2 size={16} aria-hidden="true" />
                 <span>Edit Profile</span>
               </button>
             ) : (
-              <div style={{ display: 'flex', gap: '10px' }}>
+              <div className="action-row">
                 <button
                   type="button"
                   className="btn btn-secondary"
                   onClick={handleCancelEdit}
                   disabled={saving}
-                  style={{ gap: '6px', height: '40px' }}
                 >
-                  <X size={16} />
+                  <X size={16} aria-hidden="true" />
                   <span>Cancel</span>
                 </button>
                 <button
@@ -453,16 +449,15 @@ export default function Profile({ onNavigateBack }) {
                   onClick={handleSaveProfile}
                   disabled={saving || !isDirty}
                   aria-busy={saving}
-                  style={{ gap: '6px', height: '40px', padding: '0 20px' }}
                 >
                   {saving ? (
                     <>
-                      <div className="spinner" style={{ width: '16px', height: '16px', borderWidth: '2px' }}></div>
+                      <span className="spinner-inline" aria-hidden="true" />
                       <span>Saving...</span>
                     </>
                   ) : (
                     <>
-                      <Save size={16} />
+                      <Save size={16} aria-hidden="true" />
                       <span>Save Changes</span>
                     </>
                   )}
@@ -473,16 +468,15 @@ export default function Profile({ onNavigateBack }) {
         </div>
 
         {saveError && (
-          <div style={{ marginTop: '20px', padding: '12px 16px', background: 'var(--danger-light)', border: '1px solid var(--danger)', borderRadius: '8px', color: 'var(--danger-text)', fontSize: '0.875rem', display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <AlertTriangle size={18} style={{ flexShrink: 0 }} />
-            <span>{saveError}</span>
-          </div>
+          <AlertBanner variant="danger" style={{ marginTop: '20px' }}>
+            {saveError}
+          </AlertBanner>
         )}
       </div>
 
       {isEditing && (
-        <div className="profile-edit-banner" style={{ margin: '0 0 4px 0' }}>
-          <div className="profile-edit-banner-icon">
+        <div className="profile-edit-banner" style={{ margin: 0 }}>
+          <div className="profile-edit-banner-icon" aria-hidden="true">
             <Sparkles size={18} />
           </div>
           <div style={{ flex: 1 }}>
@@ -491,7 +485,7 @@ export default function Profile({ onNavigateBack }) {
               <span className="profile-edit-banner-chip">EDIT MODE ACTIVE</span>
             </div>
             <div className="profile-edit-banner-desc">
-              {isDoctor 
+              {isDoctor
                 ? 'Update your practitioner contact details and biographical information. Click Save Changes in the top bar to apply updates.'
                 : 'Update your legal demographics, primary phone number, and emergency contact details. Click Save Changes in the top bar to apply updates.'}
             </div>
@@ -500,27 +494,29 @@ export default function Profile({ onNavigateBack }) {
       )}
 
       <div className="profile-page-grid">
-        
         <div className="profile-card-modern">
           <div className="profile-card-modern-header">
             <div className="profile-card-modern-title">
-              <div className="profile-card-header-icon primary">
+              <div className="profile-card-header-icon primary" aria-hidden="true">
                 <User size={18} />
               </div>
               <div>
-                <div style={{ fontSize: '0.95rem', fontWeight: 700, color: '#0F172A' }}>Personal Details</div>
-                <div style={{ fontSize: '0.75rem', color: '#64748B', marginTop: '1px' }}>Identity attributes & verified communications</div>
+                <div className="card-title" style={{ fontSize: '0.95rem', fontWeight: 700, color: 'var(--text)' }}>
+                  Personal Details
+                </div>
+                <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '1px' }}>
+                  Identity attributes &amp; verified communications
+                </div>
               </div>
             </div>
             <span className="profile-field-tag required">Identity</span>
           </div>
 
           <div className="profile-card-modern-body">
-            
             <div className="profile-edit-field">
               <div className="profile-field-label-row">
                 <label className="profile-field-label" htmlFor="input-name">
-                  <User size={13} />
+                  <User size={13} aria-hidden="true" />
                   <span>Full Legal Name</span>
                 </label>
                 <span className="profile-field-tag required">Required</span>
@@ -528,7 +524,7 @@ export default function Profile({ onNavigateBack }) {
               {isEditing ? (
                 <>
                   <div className="profile-input-wrap">
-                    <div className="profile-input-icon">
+                    <div className="profile-input-icon" aria-hidden="true">
                       <User size={16} />
                     </div>
                     <input
@@ -546,7 +542,7 @@ export default function Profile({ onNavigateBack }) {
               ) : (
                 <div className="profile-view-tile">
                   <div className="profile-view-value">
-                    <User size={16} color="#2563EB" />
+                    <User size={16} color="var(--primary)" aria-hidden="true" />
                     <span>{profileData?.name || <span className="profile-view-value muted">Not provided</span>}</span>
                   </div>
                   <span className="profile-field-tag">Legal</span>
@@ -556,21 +552,21 @@ export default function Profile({ onNavigateBack }) {
 
             <div className="profile-edit-field">
               <div className="profile-field-label-row">
-                <label className="profile-field-label" htmlFor="input-email-ro">
-                  <Mail size={13} />
+                <span className="profile-field-label">
+                  <Mail size={13} aria-hidden="true" />
                   <span>Email Address (Account Identifier)</span>
-                </label>
+                </span>
                 <span className="profile-field-tag locked">
-                  <Lock size={10} style={{ display: 'inline', marginRight: '3px' }} />
+                  <Lock size={10} style={{ display: 'inline', marginRight: '3px' }} aria-hidden="true" />
                   Immutable
                 </span>
               </div>
               <div className="profile-view-tile readonly">
                 <div className="profile-view-value">
-                  <Mail size={16} color="#64748B" />
-                  <span style={{ fontFamily: 'monospace', fontWeight: 600 }}>{profileData?.email}</span>
+                  <Mail size={16} color="var(--text-muted)" aria-hidden="true" />
+                  <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}>{profileData?.email}</span>
                 </div>
-                <Lock size={14} color="#0F766E" />
+                <Lock size={14} color="var(--teal-text)" aria-hidden="true" />
               </div>
               <div className="profile-field-hint">Cryptographic root account identifier (cannot be modified).</div>
             </div>
@@ -578,7 +574,7 @@ export default function Profile({ onNavigateBack }) {
             <div className="profile-edit-field">
               <div className="profile-field-label-row">
                 <label className="profile-field-label" htmlFor="input-phone">
-                  <Phone size={13} />
+                  <Phone size={13} aria-hidden="true" />
                   <span>Primary Phone Number</span>
                 </label>
                 <span className="profile-field-tag optional">Optional</span>
@@ -586,7 +582,7 @@ export default function Profile({ onNavigateBack }) {
               {isEditing ? (
                 <>
                   <div className="profile-input-wrap">
-                    <div className="profile-input-icon">
+                    <div className="profile-input-icon" aria-hidden="true">
                       <Phone size={16} />
                     </div>
                     <input
@@ -603,7 +599,7 @@ export default function Profile({ onNavigateBack }) {
               ) : (
                 <div className="profile-view-tile">
                   <div className="profile-view-value">
-                    <Phone size={16} color={profileData?.phone ? "#2563EB" : "#94A3B8"} />
+                    <Phone size={16} color={profileData?.phone ? 'var(--primary)' : 'var(--text-light)'} aria-hidden="true" />
                     <span>{profileData?.phone || <span className="profile-view-value muted">Not provided</span>}</span>
                   </div>
                 </div>
@@ -615,7 +611,7 @@ export default function Profile({ onNavigateBack }) {
                 <div className="profile-edit-field">
                   <div className="profile-field-label-row">
                     <label className="profile-field-label" htmlFor="input-dob">
-                      <Calendar size={13} />
+                      <Calendar size={13} aria-hidden="true" />
                       <span>Date of Birth</span>
                     </label>
                     <span className="profile-field-tag">Demographic</span>
@@ -623,7 +619,7 @@ export default function Profile({ onNavigateBack }) {
                   {isEditing ? (
                     <>
                       <div className="profile-input-wrap">
-                        <div className="profile-input-icon">
+                        <div className="profile-input-icon" aria-hidden="true">
                           <Calendar size={16} />
                         </div>
                         <input
@@ -639,7 +635,7 @@ export default function Profile({ onNavigateBack }) {
                   ) : (
                     <div className="profile-view-tile">
                       <div className="profile-view-value">
-                        <Calendar size={16} color={profileData?.date_of_birth || profileData?.dob ? "#2563EB" : "#94A3B8"} />
+                        <Calendar size={16} color={profileData?.date_of_birth || profileData?.dob ? 'var(--primary)' : 'var(--text-light)'} aria-hidden="true" />
                         <span>{profileData?.date_of_birth || profileData?.dob || <span className="profile-view-value muted">Not provided</span>}</span>
                       </div>
                     </div>
@@ -649,7 +645,7 @@ export default function Profile({ onNavigateBack }) {
                 <div className="profile-edit-field">
                   <div className="profile-field-label-row">
                     <label className="profile-field-label" htmlFor="input-gender">
-                      <UserCheck size={13} />
+                      <UserCheck size={13} aria-hidden="true" />
                       <span>Biological Sex / Gender</span>
                     </label>
                     <span className="profile-field-tag">Demographic</span>
@@ -657,7 +653,7 @@ export default function Profile({ onNavigateBack }) {
                   {isEditing ? (
                     <>
                       <div className="profile-input-wrap">
-                        <div className="profile-input-icon">
+                        <div className="profile-input-icon" aria-hidden="true">
                           <UserCheck size={16} />
                         </div>
                         <select
@@ -679,7 +675,7 @@ export default function Profile({ onNavigateBack }) {
                   ) : (
                     <div className="profile-view-tile">
                       <div className="profile-view-value">
-                        <UserCheck size={16} color={profileData?.gender ? "#2563EB" : "#94A3B8"} />
+                        <UserCheck size={16} color={profileData?.gender ? 'var(--primary)' : 'var(--text-light)'} aria-hidden="true" />
                         <span>{profileData?.gender || <span className="profile-view-value muted">Not provided</span>}</span>
                       </div>
                     </div>
@@ -692,7 +688,7 @@ export default function Profile({ onNavigateBack }) {
               <div className="profile-edit-field">
                 <div className="profile-field-label-row">
                   <label className="profile-field-label" htmlFor="input-yoe">
-                    <Award size={13} />
+                    <Award size={13} aria-hidden="true" />
                     <span>Years of Experience</span>
                   </label>
                   <span className="profile-field-tag locked">Experience</span>
@@ -700,7 +696,7 @@ export default function Profile({ onNavigateBack }) {
                 {isEditing ? (
                   <>
                     <div className="profile-input-wrap">
-                      <div className="profile-input-icon">
+                      <div className="profile-input-icon" aria-hidden="true">
                         <Award size={16} />
                       </div>
                       <input
@@ -719,7 +715,7 @@ export default function Profile({ onNavigateBack }) {
                 ) : (
                   <div className="profile-view-tile">
                     <div className="profile-view-value">
-                      <Award size={16} color="#0D9488" />
+                      <Award size={16} color="var(--teal)" aria-hidden="true" />
                       <span>
                         {profileData?.years_of_experience !== null && profileData?.years_of_experience !== undefined
                           ? `${profileData.years_of_experience} years`
@@ -736,14 +732,14 @@ export default function Profile({ onNavigateBack }) {
         <div className="profile-card-modern">
           <div className="profile-card-modern-header">
             <div className="profile-card-modern-title">
-              <div className={`profile-card-header-icon ${isDoctor ? 'doctor' : 'medical'}`}>
+              <div className={`profile-card-header-icon ${isDoctor ? 'doctor' : 'medical'}`} aria-hidden="true">
                 {isDoctor ? <Stethoscope size={18} /> : <Heart size={18} />}
               </div>
               <div>
-                <div style={{ fontSize: '0.95rem', fontWeight: 700, color: '#0F172A' }}>
+                <div className="card-title" style={{ fontSize: '0.95rem', fontWeight: 700, color: 'var(--text)' }}>
                   {isDoctor ? 'Clinical & Professional Credentials' : 'Medical & Emergency Info'}
                 </div>
-                <div style={{ fontSize: '0.75rem', color: '#64748B', marginTop: '1px' }}>
+                <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '1px' }}>
                   {isDoctor ? 'Verified hospital practice & specialization' : 'Critical triage parameters & contact chain'}
                 </div>
               </div>
@@ -759,7 +755,7 @@ export default function Profile({ onNavigateBack }) {
                 <div className="profile-edit-field">
                   <div className="profile-field-label-row">
                     <label className="profile-field-label" htmlFor="input-bloodgroup">
-                      <Activity size={13} />
+                      <Activity size={13} aria-hidden="true" />
                       <span>Blood Group</span>
                     </label>
                     <span className="profile-field-tag clinical">Clinical</span>
@@ -767,7 +763,7 @@ export default function Profile({ onNavigateBack }) {
                   {isEditing ? (
                     <>
                       <div className="profile-input-wrap">
-                        <div className="profile-input-icon">
+                        <div className="profile-input-icon" aria-hidden="true">
                           <Activity size={16} />
                         </div>
                         <select
@@ -792,11 +788,11 @@ export default function Profile({ onNavigateBack }) {
                   ) : (
                     <div className="profile-view-tile">
                       <div className="profile-view-value">
-                        <Activity size={16} color="#DC2626" />
+                        <Activity size={16} color="var(--danger)" aria-hidden="true" />
                         {profileData?.blood_group ? (
                           <span className="profile-blood-pill">
-                            <Droplet size={12} />
-                            {profileData.blood_group}
+                            <Droplet size={12} aria-hidden="true" />
+                            <span>{profileData.blood_group}</span>
                           </span>
                         ) : (
                           <span className="profile-view-value muted">Not provided</span>
@@ -810,7 +806,7 @@ export default function Profile({ onNavigateBack }) {
                 <div className="profile-edit-field">
                   <div className="profile-field-label-row">
                     <label className="profile-field-label" htmlFor="input-allergies">
-                      <AlertTriangle size={13} />
+                      <AlertTriangle size={13} aria-hidden="true" />
                       <span>Known Allergies</span>
                     </label>
                     <span className="profile-field-tag clinical">Alert</span>
@@ -832,7 +828,7 @@ export default function Profile({ onNavigateBack }) {
                     <>
                       {profileData?.known_allergies ? (
                         <div className="profile-allergy-alert">
-                          <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+                          <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: '2px' }} aria-hidden="true" />
                           <div>
                             <strong>Reported Allergies: </strong>
                             <span>{profileData.known_allergies}</span>
@@ -841,7 +837,7 @@ export default function Profile({ onNavigateBack }) {
                       ) : (
                         <div className="profile-view-tile">
                           <div className="profile-view-value">
-                            <AlertTriangle size={16} color="#94A3B8" />
+                            <AlertTriangle size={16} color="var(--text-light)" aria-hidden="true" />
                             <span className="profile-view-value muted">No known drug allergies recorded</span>
                           </div>
                           <span className="profile-field-tag optional">Clear</span>
@@ -854,7 +850,7 @@ export default function Profile({ onNavigateBack }) {
                 <div className="profile-edit-field">
                   <div className="profile-field-label-row">
                     <label className="profile-field-label" htmlFor="input-emergency-name">
-                      <User size={13} />
+                      <User size={13} aria-hidden="true" />
                       <span>Emergency Contact Name</span>
                     </label>
                     <span className="profile-field-tag emergency">Emergency</span>
@@ -862,7 +858,7 @@ export default function Profile({ onNavigateBack }) {
                   {isEditing ? (
                     <>
                       <div className="profile-input-wrap">
-                        <div className="profile-input-icon">
+                        <div className="profile-input-icon" aria-hidden="true">
                           <User size={16} />
                         </div>
                         <input
@@ -879,7 +875,7 @@ export default function Profile({ onNavigateBack }) {
                   ) : (
                     <div className="profile-view-tile">
                       <div className="profile-view-value">
-                        <User size={16} color={profileData?.emergency_contact_name ? "#D97706" : "#94A3B8"} />
+                        <User size={16} color={profileData?.emergency_contact_name ? 'var(--warning)' : 'var(--text-light)'} aria-hidden="true" />
                         <span>{profileData?.emergency_contact_name || <span className="profile-view-value muted">Not provided</span>}</span>
                       </div>
                       <span className="profile-field-tag emergency">Next of Kin</span>
@@ -890,7 +886,7 @@ export default function Profile({ onNavigateBack }) {
                 <div className="profile-edit-field">
                   <div className="profile-field-label-row">
                     <label className="profile-field-label" htmlFor="input-emergency-phone">
-                      <Phone size={13} />
+                      <Phone size={13} aria-hidden="true" />
                       <span>Emergency Contact Phone</span>
                     </label>
                     <span className="profile-field-tag emergency">Emergency</span>
@@ -898,7 +894,7 @@ export default function Profile({ onNavigateBack }) {
                   {isEditing ? (
                     <>
                       <div className="profile-input-wrap">
-                        <div className="profile-input-icon">
+                        <div className="profile-input-icon" aria-hidden="true">
                           <Phone size={16} />
                         </div>
                         <input
@@ -915,7 +911,7 @@ export default function Profile({ onNavigateBack }) {
                   ) : (
                     <div className="profile-view-tile">
                       <div className="profile-view-value">
-                        <Phone size={16} color={profileData?.emergency_contact_phone ? "#D97706" : "#94A3B8"} />
+                        <Phone size={16} color={profileData?.emergency_contact_phone ? 'var(--warning)' : 'var(--text-light)'} aria-hidden="true" />
                         <span>{profileData?.emergency_contact_phone || <span className="profile-view-value muted">Not provided</span>}</span>
                       </div>
                       <span className="profile-field-tag emergency">24/7 Priority</span>
@@ -928,7 +924,7 @@ export default function Profile({ onNavigateBack }) {
                 <div className="profile-edit-field">
                   <div className="profile-field-label-row">
                     <label className="profile-field-label" htmlFor="input-spec">
-                      <Activity size={13} />
+                      <Activity size={13} aria-hidden="true" />
                       <span>Specialization</span>
                     </label>
                     <span className="profile-field-tag locked">Verified</span>
@@ -936,7 +932,7 @@ export default function Profile({ onNavigateBack }) {
                   {isEditing ? (
                     <>
                       <div className="profile-input-wrap">
-                        <div className="profile-input-icon">
+                        <div className="profile-input-icon" aria-hidden="true">
                           <Activity size={16} />
                         </div>
                         <input
@@ -953,7 +949,7 @@ export default function Profile({ onNavigateBack }) {
                   ) : (
                     <div className="profile-view-tile">
                       <div className="profile-view-value">
-                        <Activity size={16} color="#0D9488" />
+                        <Activity size={16} color="var(--teal)" aria-hidden="true" />
                         <span>{profileData?.specialization || <span className="profile-view-value muted">Not provided</span>}</span>
                       </div>
                     </div>
@@ -963,7 +959,7 @@ export default function Profile({ onNavigateBack }) {
                 <div className="profile-edit-field">
                   <div className="profile-field-label-row">
                     <label className="profile-field-label" htmlFor="input-license">
-                      <Shield size={13} />
+                      <Shield size={13} aria-hidden="true" />
                       <span>Medical License Number</span>
                     </label>
                     <span className="profile-field-tag locked">Verified</span>
@@ -971,7 +967,7 @@ export default function Profile({ onNavigateBack }) {
                   {isEditing ? (
                     <>
                       <div className="profile-input-wrap">
-                        <div className="profile-input-icon">
+                        <div className="profile-input-icon" aria-hidden="true">
                           <Shield size={16} />
                         </div>
                         <input
@@ -988,8 +984,8 @@ export default function Profile({ onNavigateBack }) {
                   ) : (
                     <div className="profile-view-tile">
                       <div className="profile-view-value">
-                        <Shield size={16} color="#0D9488" />
-                        <span style={{ fontFamily: 'monospace', fontWeight: 600 }}>
+                        <Shield size={16} color="var(--teal)" aria-hidden="true" />
+                        <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}>
                           {profileData?.license_number || <span className="profile-view-value muted">Not provided</span>}
                         </span>
                       </div>
@@ -1000,7 +996,7 @@ export default function Profile({ onNavigateBack }) {
                 <div className="profile-edit-field">
                   <div className="profile-field-label-row">
                     <label className="profile-field-label" htmlFor="input-hosp">
-                      <Building2 size={13} />
+                      <Building2 size={13} aria-hidden="true" />
                       <span>Hospital Affiliation</span>
                     </label>
                     <span className="profile-field-tag locked">Verified</span>
@@ -1008,7 +1004,7 @@ export default function Profile({ onNavigateBack }) {
                   {isEditing ? (
                     <>
                       <div className="profile-input-wrap">
-                        <div className="profile-input-icon">
+                        <div className="profile-input-icon" aria-hidden="true">
                           <Building2 size={16} />
                         </div>
                         <input
@@ -1025,7 +1021,7 @@ export default function Profile({ onNavigateBack }) {
                   ) : (
                     <div className="profile-view-tile">
                       <div className="profile-view-value">
-                        <Building2 size={16} color="#0D9488" />
+                        <Building2 size={16} color="var(--teal)" aria-hidden="true" />
                         <span>{profileData?.hospital_or_clinic || profileData?.hospital_affiliation || <span className="profile-view-value muted">Not provided</span>}</span>
                       </div>
                     </div>
@@ -1035,13 +1031,11 @@ export default function Profile({ onNavigateBack }) {
                 <div className="profile-edit-field">
                   <div className="profile-field-label-row">
                     <label className="profile-field-label" htmlFor="input-bio">
-                      <FileText size={13} />
+                      <FileText size={13} aria-hidden="true" />
                       <span>Clinical Bio</span>
                     </label>
                     {isEditing && (
-                      <span className="profile-field-tag optional">
-                        {formData.bio.length} / 500 chars
-                      </span>
+                      <span className="profile-field-tag optional">{formData.bio.length} / 500 chars</span>
                     )}
                   </div>
                   {isEditing ? (
@@ -1074,15 +1068,15 @@ export default function Profile({ onNavigateBack }) {
       <div className="profile-card-modern">
         <div className="profile-card-modern-header">
           <div className="profile-card-modern-title">
-            <div className="profile-card-header-icon crypto">
+            <div className="profile-card-header-icon crypto" aria-hidden="true">
               <Lock size={18} />
             </div>
             <div>
-              <div style={{ fontSize: '0.95rem', fontWeight: 700, color: '#0F172A' }}>
-                Cryptographic Identity & Security Settings
+              <div className="card-title" style={{ fontSize: '0.95rem', fontWeight: 700, color: 'var(--text)' }}>
+                Cryptographic Identity &amp; Security Settings
               </div>
-              <div style={{ fontSize: '0.75rem', color: '#64748B', marginTop: '1px' }}>
-                Session authentication, public key fingerprints & credentials
+              <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '1px' }}>
+                Session authentication, public key fingerprints &amp; credentials
               </div>
             </div>
           </div>
@@ -1090,66 +1084,57 @@ export default function Profile({ onNavigateBack }) {
         </div>
 
         <div className="profile-card-modern-body">
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '16px' }}>
-            <div style={{ padding: '16px', borderRadius: '8px', border: '1px solid var(--border)', background: 'var(--surface-muted)' }}>
-              <div style={{ fontSize: '0.75rem', fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', marginBottom: '4px' }}>
-                Account Authority
-              </div>
-              <div style={{ fontSize: '1.05rem', fontWeight: 700, color: 'var(--text)', textTransform: 'capitalize' }}>
+          <div className="telemetry-grid">
+            <div className="detail-tile">
+              <span className="profile-field-label">Account Authority</span>
+              <div className="profile-view-value" style={{ fontSize: '1.05rem', fontWeight: 700, textTransform: 'capitalize' }}>
                 {profileData?.role} Level Access
               </div>
-              <div style={{ fontSize: '0.8125rem', color: 'var(--text-muted)', marginTop: '4px' }}>
+              <div className="profile-field-hint">
                 {isDoctor ? 'Authorized for patient key envelope receipt' : 'Full cryptographic custody over uploaded packages'}
               </div>
             </div>
 
-            <div style={{ padding: '16px', borderRadius: '8px', border: '1px solid var(--border)', background: 'var(--surface-muted)' }}>
-              <div style={{ fontSize: '0.75rem', fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', marginBottom: '4px' }}>
-                CSRF Defense
-              </div>
-              <div style={{ fontSize: '1.05rem', fontWeight: 700, color: 'var(--success-text)' }}>
+            <div className="detail-tile">
+              <span className="profile-field-label">CSRF Defense</span>
+              <div className="profile-view-value" style={{ fontSize: '1.05rem', fontWeight: 700, color: 'var(--success-text)' }}>
                 Stateless Double-Submit
               </div>
-              <div style={{ fontSize: '0.8125rem', color: 'var(--text-muted)', marginTop: '4px' }}>
+              <div className="profile-field-hint">
                 SameSite=Strict cookie + X-CSRF-Token header bound to JWT
               </div>
             </div>
           </div>
 
           {profileData?.public_key_fingerprint && (
-            <div style={{ padding: '16px', borderRadius: '8px', border: '1px solid var(--border)', background: 'var(--surface-muted)' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+            <div className="detail-tile" style={{ gap: '8px' }}>
+              <div className="workspace-header" style={{ width: '100%' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <KeyRound size={16} color="var(--primary)" />
-                  <span style={{ fontSize: '0.8125rem', fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase' }}>
-                    RSA-OAEP-2048 Public Key Fingerprint
-                  </span>
+                  <KeyRound size={16} color="var(--primary)" aria-hidden="true" />
+                  <span className="profile-field-label">RSA-OAEP-2048 Public Key Fingerprint</span>
                 </div>
                 <button
                   type="button"
-                  className="btn btn-ghost"
+                  className="btn btn-ghost btn-sm"
                   onClick={handleCopyFingerprint}
-                  style={{ padding: '4px 8px', fontSize: '0.75rem', gap: '4px' }}
                 >
-                  {copiedFingerprint ? <Check size={14} color="var(--success)" /> : <Copy size={14} />}
+                  {copiedFingerprint ? <Check size={14} color="var(--success)" aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
                   <span>{copiedFingerprint ? 'Copied' : 'Copy'}</span>
                 </button>
               </div>
-              <div
-                className="font-mono tabular-nums"
+              <code
+                className="mono-code tabular-nums"
                 style={{
                   fontSize: '0.875rem',
-                  color: 'var(--text)',
-                  wordBreak: 'break-all',
                   background: 'var(--surface)',
                   padding: '8px 12px',
-                  borderRadius: '6px',
-                  border: '1px solid var(--border)'
+                  width: '100%',
+                  overflowWrap: 'anywhere'
                 }}
               >
                 {profileData.public_key_fingerprint}
-              </div>
-              <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '6px' }}>
+              </code>
+              <div className="profile-field-hint">
                 SPKI DER SHA-256 fingerprint displayed to patients prior to envelope wrapping.
               </div>
             </div>
@@ -1157,7 +1142,7 @@ export default function Profile({ onNavigateBack }) {
 
           <div style={{ borderTop: '1px solid var(--border)', paddingTop: '16px' }}>
             {!showPasswordSection ? (
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div className="workspace-header">
                 <div>
                   <div style={{ fontSize: '0.9375rem', fontWeight: 600, color: 'var(--text)' }}>
                     Change Account Password
@@ -1170,40 +1155,38 @@ export default function Profile({ onNavigateBack }) {
                   type="button"
                   className="btn btn-secondary"
                   onClick={() => setShowPasswordSection(true)}
-                  style={{ gap: '6px' }}
                 >
-                  <Lock size={15} />
+                  <Lock size={15} aria-hidden="true" />
                   <span>Change Password</span>
                 </button>
               </div>
             ) : (
-              <form onSubmit={handleChangePassword} style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <form onSubmit={handleChangePassword} className="dashboard-stack" style={{ gap: '16px' }}>
+                <div className="workspace-header">
                   <div style={{ fontSize: '0.9375rem', fontWeight: 700, color: 'var(--text)' }}>
                     Update Account Password
                   </div>
                   <button
                     type="button"
-                    className="btn btn-ghost"
+                    className="btn btn-ghost btn-sm"
                     onClick={() => {
                       setShowPasswordSection(false);
                       setPasswordError(null);
                       setPasswordForm({ currentPassword: '', newPassword: '', confirmPassword: '' });
                     }}
-                    style={{ padding: '4px 8px', fontSize: '0.8125rem' }}
                   >
                     Cancel
                   </button>
                 </div>
 
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '14px' }}>
+                <div className="telemetry-grid">
                   <div className="profile-edit-field">
                     <label htmlFor="pwd-current" className="profile-field-label">
-                      <Lock size={13} />
+                      <Lock size={13} aria-hidden="true" />
                       <span>Current Password</span>
                     </label>
                     <div className="profile-input-wrap">
-                      <div className="profile-input-icon">
+                      <div className="profile-input-icon" aria-hidden="true">
                         <Lock size={16} />
                       </div>
                       <input
@@ -1220,11 +1203,11 @@ export default function Profile({ onNavigateBack }) {
 
                   <div className="profile-edit-field">
                     <label htmlFor="pwd-new" className="profile-field-label">
-                      <Lock size={13} />
+                      <Lock size={13} aria-hidden="true" />
                       <span>New Password (min 8 chars)</span>
                     </label>
                     <div className="profile-input-wrap">
-                      <div className="profile-input-icon">
+                      <div className="profile-input-icon" aria-hidden="true">
                         <Lock size={16} />
                       </div>
                       <input
@@ -1241,11 +1224,11 @@ export default function Profile({ onNavigateBack }) {
 
                   <div className="profile-edit-field">
                     <label htmlFor="pwd-confirm" className="profile-field-label">
-                      <Lock size={13} />
+                      <Lock size={13} aria-hidden="true" />
                       <span>Confirm New Password</span>
                     </label>
                     <div className="profile-input-wrap">
-                      <div className="profile-input-icon">
+                      <div className="profile-input-icon" aria-hidden="true">
                         <Lock size={16} />
                       </div>
                       <input
@@ -1261,14 +1244,12 @@ export default function Profile({ onNavigateBack }) {
                   </div>
                 </div>
 
-                <div style={{ fontSize: '0.8125rem', color: 'var(--warning-text)', background: 'var(--warning-light)', padding: '10px 14px', borderRadius: '6px', border: '1px solid var(--warning)' }}>
+                <AlertBanner variant="warning">
                   Notice: After changing your password, your active session will be invalidated immediately. You will be redirected to the sign-in screen.
-                </div>
+                </AlertBanner>
 
                 {passwordError && (
-                  <div style={{ fontSize: '0.8125rem', color: 'var(--danger-text)', background: 'var(--danger-light)', padding: '8px 12px', borderRadius: '6px', border: '1px solid var(--danger)' }}>
-                    {passwordError}
-                  </div>
+                  <AlertBanner variant="danger">{passwordError}</AlertBanner>
                 )}
 
                 <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
@@ -1276,17 +1257,16 @@ export default function Profile({ onNavigateBack }) {
                     type="submit"
                     className="btn btn-primary"
                     disabled={passwordSaving}
-                    style={{ gap: '6px' }}
                   >
                     {passwordSaving ? (
                       <>
-                        <div className="spinner" style={{ width: '14px', height: '14px', borderWidth: '2px' }}></div>
+                        <span className="spinner-inline" aria-hidden="true" />
                         <span>Updating Password...</span>
                       </>
                     ) : (
                       <>
-                        <Lock size={15} />
-                        <span>Confirm & Change Password</span>
+                        <Lock size={15} aria-hidden="true" />
+                        <span>Confirm &amp; Change Password</span>
                       </>
                     )}
                   </button>
@@ -1296,6 +1276,19 @@ export default function Profile({ onNavigateBack }) {
           </div>
         </div>
       </div>
+
+      <ConfirmModal
+        isOpen={confirmDiscardOpen}
+        onClose={() => setConfirmDiscardOpen(false)}
+        onConfirm={() => {
+          setConfirmDiscardOpen(false);
+          resetProfileForm();
+        }}
+        title="Discard Profile Changes"
+        message="You have unsaved changes. Discard modifications and revert to saved profile?"
+        confirmLabel="Discard Changes"
+        variant="danger"
+      />
     </div>
   );
 }

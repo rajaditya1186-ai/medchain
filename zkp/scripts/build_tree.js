@@ -61,9 +61,11 @@ async function main() {
     });
   }
 
-  const zeroHash = poseidon([0n, 0n]);
+  // Empty slots must hold a value with no known Poseidon preimage. Using
+  // Poseidon(0, 0) here would let anyone prove membership with secret=0, salt=0.
+  const emptyLeaf = F.e(0n);
   for (let i = credentials.length; i < CAPACITY; i++) {
-    leaves[i] = zeroHash;
+    leaves[i] = emptyLeaf;
   }
 
   const treeLevels = [leaves];
@@ -102,6 +104,8 @@ async function main() {
   }
 
   const outputData = {
+    environment: "development-only-synthetic",
+    _warning: "SYNTHETIC DEVELOPMENT-ONLY DEMO CREDENTIALS - EXCLUDED FROM PRODUCTION BUILDS",
     depth: DEPTH,
     capacity: CAPACITY,
     merkle_root: merkleRoot,

@@ -1,4 +1,7 @@
+from collections import OrderedDict, deque
 import secrets
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any, Tuple
 import jwt
@@ -14,10 +17,44 @@ DISALLOWED_COMMON_PASSWORDS = {
     "patient123", "patient123!"
 }
 
-_IN_MEMORY_LOGIN_ATTEMPTS: Dict[str, Dict[str, Any]] = {}
+_ATTEMPTS_LOCK = threading.Lock()
+_IN_MEMORY_LOGIN_ATTEMPTS: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+_IP_RATE_LOCK = threading.Lock()
+_IP_AUTH_WINDOWS: "OrderedDict[str, deque]" = OrderedDict()
+
+def check_ip_rate_limit(request: Request, scope: str = "auth", max_requests_override: Optional[int] = None) -> None:
+    max_requests = int(max_requests_override if max_requests_override is not None else settings.AUTH_IP_RATE_LIMIT_MAX_REQUESTS)
+    window_sec = int(settings.AUTH_IP_RATE_LIMIT_WINDOW_SECONDS)
+    if max_requests <= 0 or window_sec <= 0:
+        return
+    client_ip = request.client.host if request and request.client else "unknown"
+    bucket_key = f"{scope}:{client_ip}"
+    now_mono = time.monotonic()
+    cutoff = now_mono - window_sec
+    with _IP_RATE_LOCK:
+        if bucket_key in _IP_AUTH_WINDOWS:
+            _IP_AUTH_WINDOWS.move_to_end(bucket_key)
+        else:
+            max_keys = max(100, int(settings.RATE_LIMIT_MAX_TRACKED_KEYS))
+            while len(_IP_AUTH_WINDOWS) >= max_keys:
+                _IP_AUTH_WINDOWS.popitem(last=False)
+            _IP_AUTH_WINDOWS[bucket_key] = deque()
+        q = _IP_AUTH_WINDOWS[bucket_key]
+        while q and q[0] < cutoff:
+            q.popleft()
+        if len(q) >= max_requests:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many authentication requests from this IP address. Please try again later."
+            )
+        q.append(now_mono)
+
+def clear_ip_rate_limits() -> None:
+    with _IP_RATE_LOCK:
+        _IP_AUTH_WINDOWS.clear()
 
 def hash_password(password: str) -> str:
-    salt = bcrypt.gensalt(rounds=12)
+    salt = bcrypt.gensalt(rounds=settings.BCRYPT_WORK_FACTOR)
     return bcrypt.hashpw(password.encode("utf-8"), salt).decode("utf-8")
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
@@ -29,6 +66,8 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 def validate_password_strength(password: str, email: str = "") -> Tuple[bool, Optional[str]]:
     if not password or len(password) < 8 or len(password) > 128:
         return False, "Password must be between 8 and 128 characters in length."
+    if len(password.encode("utf-8")) > 72:
+        return False, "Password must not exceed 72 bytes when UTF-8 encoded (bcrypt limit)."
     if not any(c.isupper() for c in password):
         return False, "Password must contain at least one uppercase letter (A-Z)."
     if not any(c.islower() for c in password):
@@ -63,12 +102,12 @@ def check_account_lockout(email: str, db=None) -> Tuple[bool, int]:
                     )
             except Exception:
                 pass
-    record = _IN_MEMORY_LOGIN_ATTEMPTS.get(clean_email)
-    if record and record.get("locked_until"):
-        if now < record["locked_until"]:
-            remaining = int((record["locked_until"] - now).total_seconds())
-            return True, max(1, remaining)
-        else:
+    with _ATTEMPTS_LOCK:
+        record = _IN_MEMORY_LOGIN_ATTEMPTS.get(clean_email)
+        if record and record.get("locked_until"):
+            if now < record["locked_until"]:
+                remaining = int((record["locked_until"] - now).total_seconds())
+                return True, max(1, remaining)
             record["failed_count"] = 0
             record["locked_until"] = None
     return False, 0
@@ -89,19 +128,26 @@ def record_failed_login(email: str, db=None, request: Optional[Request] = None) 
                 log_security_event("account_lockout", clean_email, "locked", request, f"Locked for {settings.LOCKOUT_MINUTES}m")
             db.users.update_one({"_id": user["_id"]}, {"$set": updates})
 
-    if clean_email not in _IN_MEMORY_LOGIN_ATTEMPTS:
-        _IN_MEMORY_LOGIN_ATTEMPTS[clean_email] = {
-            "failed_count": 0,
-            "last_failed": now,
-            "locked_until": None
-        }
-    entry = _IN_MEMORY_LOGIN_ATTEMPTS[clean_email]
-    entry["failed_count"] += 1
-    entry["last_failed"] = now
-    if entry["failed_count"] >= settings.LOGIN_MAX_FAILURES:
-        entry["locked_until"] = now + timedelta(minutes=settings.LOCKOUT_MINUTES)
-        log_security_event("account_lockout", clean_email, "locked", request, f"Locked for {settings.LOCKOUT_MINUTES}m")
-    return max(failed_count, entry["failed_count"])
+    with _ATTEMPTS_LOCK:
+        if clean_email in _IN_MEMORY_LOGIN_ATTEMPTS:
+            _IN_MEMORY_LOGIN_ATTEMPTS.move_to_end(clean_email)
+        else:
+            max_keys = max(100, int(settings.RATE_LIMIT_MAX_TRACKED_KEYS))
+            while len(_IN_MEMORY_LOGIN_ATTEMPTS) >= max_keys:
+                _IN_MEMORY_LOGIN_ATTEMPTS.popitem(last=False)
+            _IN_MEMORY_LOGIN_ATTEMPTS[clean_email] = {
+                "failed_count": 0,
+                "last_failed": now,
+                "locked_until": None
+            }
+        entry = _IN_MEMORY_LOGIN_ATTEMPTS[clean_email]
+        entry["failed_count"] += 1
+        entry["last_failed"] = now
+        if entry["failed_count"] >= settings.LOGIN_MAX_FAILURES:
+            entry["locked_until"] = now + timedelta(minutes=settings.LOCKOUT_MINUTES)
+            log_security_event("account_lockout", clean_email, "locked", request, f"Locked for {settings.LOCKOUT_MINUTES}m")
+        mem_count = entry["failed_count"]
+    return max(failed_count, mem_count)
 
 def reset_failed_logins(email: str, db=None):
     clean_email = email.lower().strip()
@@ -110,9 +156,10 @@ def reset_failed_logins(email: str, db=None):
             {"email": clean_email},
             {"$set": {"failed_login_count": 0, "locked_until": None}}
         )
-    if clean_email in _IN_MEMORY_LOGIN_ATTEMPTS:
-        _IN_MEMORY_LOGIN_ATTEMPTS[clean_email]["failed_count"] = 0
-        _IN_MEMORY_LOGIN_ATTEMPTS[clean_email]["locked_until"] = None
+    with _ATTEMPTS_LOCK:
+        if clean_email in _IN_MEMORY_LOGIN_ATTEMPTS:
+            _IN_MEMORY_LOGIN_ATTEMPTS[clean_email]["failed_count"] = 0
+            _IN_MEMORY_LOGIN_ATTEMPTS[clean_email]["locked_until"] = None
 
 def log_security_event(event_type: str, user_email: str, status: str, request: Optional[Request] = None, detail: str = ""):
     try:
@@ -136,6 +183,9 @@ def log_security_event(event_type: str, user_email: str, status: str, request: O
 def generate_csrf_token() -> str:
     return secrets.token_urlsafe(32)
 
+def extract_token_from_request(request: Request) -> Optional[str]:
+    return request.cookies.get("access_token")
+
 def create_access_token(data: dict, csrf_token: str, expires_delta: Optional[timedelta] = None) -> str:
     to_encode = data.copy()
     now = datetime.now(timezone.utc)
@@ -151,12 +201,7 @@ def create_access_token(data: dict, csrf_token: str, expires_delta: Optional[tim
     return jwt.encode(to_encode, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
 
 def get_current_user(request: Request) -> Dict[str, Any]:
-    token = request.cookies.get("access_token")
-    if not token:
-        auth_header = request.headers.get("Authorization") or request.headers.get("authorization")
-        if auth_header and auth_header.startswith("Bearer "):
-            token = auth_header.split(" ", 1)[1].strip()
-
+    token = extract_token_from_request(request)
     if not token:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -173,12 +218,33 @@ def get_current_user(request: Request) -> Dict[str, Any]:
             )
 
         db = get_database()
-        user = db.users.find_one({"$or": [{"_id": sub}, {"email": str(sub).lower()}]})
+        user = db.users.find_one({"_id": sub})
         if not user:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="User not found."
             )
+
+        token_tv = payload.get("tv")
+        user_tv = int(user.get("token_version", 0))
+        if token_tv is not None and int(token_tv) != user_tv:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Session invalidated after credential update. Please log in again."
+            )
+
+        pwd_changed = user.get("password_changed_at")
+        token_iat = payload.get("iat")
+        if pwd_changed and token_iat is not None and token_tv is None:
+            try:
+                pwd_ts = int(datetime.fromisoformat(str(pwd_changed)).timestamp())
+                if int(token_iat) < pwd_ts:
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Session invalidated after password change. Please log in again."
+                    )
+            except ValueError:
+                pass
 
         user["id"] = str(user["_id"])
         return user
@@ -201,12 +267,7 @@ def verify_csrf(request: Request):
     if path in ["/auth/login", "/auth/register"]:
         return
 
-    token = request.cookies.get("access_token")
-    if not token:
-        auth_header = request.headers.get("Authorization") or request.headers.get("authorization")
-        if auth_header and auth_header.startswith("Bearer "):
-            token = auth_header.split(" ", 1)[1].strip()
-
+    token = extract_token_from_request(request)
     if not token:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

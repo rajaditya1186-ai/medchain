@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Response
 from pydantic import BaseModel, Field
+from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.serialization import load_der_public_key
 
 from app.config import settings
@@ -91,7 +92,22 @@ async def update_user_profile(
     except Exception:
         raw_body = {}
 
-    forbidden_fields = {"email", "role", "_id", "id", "password_hash", "password", "public_key", "verification_status"}
+    forbidden_fields = {
+        "email",
+        "role",
+        "_id",
+        "id",
+        "password_hash",
+        "password",
+        "public_key",
+        "public_key_fingerprint",
+        "public_key_registered_at",
+        "verification_status",
+        "token_version",
+        "failed_login_count",
+        "locked_until",
+        "created_at",
+    }
     attempted_forbidden = [k for k in forbidden_fields if k in raw_body and raw_body[k] is not None]
     if attempted_forbidden:
         raise HTTPException(
@@ -120,7 +136,6 @@ async def update_user_profile(
         if payload.date_of_birth is not None or payload.dob is not None:
             dob_val = (payload.date_of_birth or payload.dob or "").strip()
             updates["date_of_birth"] = dob_val if dob_val else None
-            updates["dob"] = dob_val if dob_val else None
 
         if payload.gender is not None:
             updates["gender"] = payload.gender.strip() if payload.gender.strip() else None
@@ -153,7 +168,6 @@ async def update_user_profile(
 
         if payload.hospital_or_clinic is not None or payload.hospital_affiliation is not None:
             hosp_val = (payload.hospital_or_clinic or payload.hospital_affiliation or "").strip()
-            updates["hospital_or_clinic"] = hosp_val if hosp_val else None
             updates["hospital_affiliation"] = hosp_val if hosp_val else None
 
         if payload.years_of_experience is not None:
@@ -212,13 +226,16 @@ def change_password(
 
     new_hash = hash_password(payload.new_password)
     now_iso = datetime.now(timezone.utc).isoformat()
+    next_token_version = int(user.get("token_version", 0)) + 1
 
     db.users.update_one(
         {"_id": user["_id"]},
         {
             "$set": {
                 "password_hash": new_hash,
-                "profile_updated_at": now_iso
+                "profile_updated_at": now_iso,
+                "password_changed_at": now_iso,
+                "token_version": next_token_version
             }
         }
     )
@@ -274,24 +291,33 @@ def register_doctor_public_key(
     csrf: None = Depends(verify_csrf)
 ):
     try:
-        der_bytes = base64.b64decode(payload.public_key)
+        der_bytes = base64.b64decode(payload.public_key, validate=True)
         if len(der_bytes) < 100:
             raise ValueError("SPKI DER byte payload is suspiciously small")
         pub_key_obj = load_der_public_key(der_bytes)
-        if pub_key_obj.key_size < 2048:
-            raise ValueError("RSA key must be at least 2048 bits")
+        if not isinstance(pub_key_obj, rsa.RSAPublicKey):
+            raise ValueError("Public key must be an RSA key")
+        if pub_key_obj.key_size != 2048:
+            raise ValueError("RSA key must be exactly 2048 bits (grant wrapped keys are validated as 256-byte RSA-OAEP-2048 ciphertext)")
+        if pub_key_obj.public_numbers().e < 65537:
+            raise ValueError("RSA public exponent must be at least 65537")
     except Exception:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid RSA-OAEP public key: must be valid Base64-encoded SPKI DER bytes of 2048-bit RSA key."
+            detail="Invalid RSA-OAEP public key: must be valid Base64-encoded SPKI DER bytes of a 2048-bit RSA key."
         )
 
     fingerprint = hashlib.sha256(der_bytes).hexdigest()
     now_iso = datetime.now(timezone.utc).isoformat()
+    doctor_id = str(current_user["_id"])
 
     db = get_database()
+    existing_user = db.users.find_one({"_id": doctor_id})
+    old_fingerprint = existing_user.get("public_key_fingerprint") if existing_user else None
+    key_rotated = bool(old_fingerprint and old_fingerprint != fingerprint)
+
     db.users.update_one(
-        {"_id": str(current_user["_id"])},
+        {"_id": doctor_id},
         {
             "$set": {
                 "public_key": payload.public_key,
@@ -301,10 +327,53 @@ def register_doctor_public_key(
         }
     )
 
+    revoked_stale_envelopes = 0
+    if key_rotated:
+        candidate_records = list(
+            db.records.find(
+                {"key_envelopes.recipient_user_id": doctor_id},
+                {"package": 0}
+            )
+        )
+        for rec in candidate_records:
+            rec_id = rec["_id"]
+            for _ in range(4):
+                current_rec = db.records.find_one({"_id": rec_id}, {"package": 0})
+                if not current_rec:
+                    break
+                envelopes = [dict(env) for env in current_rec.get("key_envelopes", [])]
+                changed = 0
+                for env in envelopes:
+                    if (
+                        env.get("recipient_user_id") == doctor_id
+                        and env.get("status") == "active"
+                        and env.get("recipient_key_fingerprint") != fingerprint
+                    ):
+                        env["status"] = "revoked"
+                        env["revoked_at"] = now_iso
+                        env["revocation_reason"] = "doctor_key_rotated"
+                        changed += 1
+                if changed == 0:
+                    break
+                cas_filter = {"_id": rec_id}
+                if "grant_version" in current_rec:
+                    cas_filter["grant_version"] = current_rec["grant_version"]
+                else:
+                    cas_filter["grant_version"] = {"$exists": False}
+                cas_res = db.records.update_one(
+                    cas_filter,
+                    {"$set": {"key_envelopes": envelopes}, "$inc": {"grant_version": 1}}
+                )
+                if getattr(cas_res, "matched_count", 1) > 0:
+                    revoked_stale_envelopes += changed
+                    break
+
     return {
         "status": "registered",
         "public_key_fingerprint": fingerprint,
-        "registered_at": now_iso
+        "registered_at": now_iso,
+        "key_rotated": key_rotated,
+        "revoked_stale_envelopes": revoked_stale_envelopes
     }
 
 @router.get("/users/{doctor_id}/public-key", response_model=DoctorPublicKeyResponse)

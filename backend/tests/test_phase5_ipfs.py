@@ -8,8 +8,8 @@ from fastapi.testclient import TestClient
 from app.main import app
 from app.config import settings
 from app.database import get_database
-from app.services.crypto_service import aes_gcm_encrypt, aes_gcm_decrypt
 from app.services.ipfs_service import decode_cid_multihash, fetch_package_by_cid
+from tests.crypto_test_helpers import aes_gcm_encrypt, aes_gcm_decrypt
 
 def create_patient_session():
     c = TestClient(app)
@@ -225,3 +225,116 @@ def test_p5_t09_disable_pinata_credentials_upload_local_fallback():
         assert decoded["multihash_code"] == 0x12
     finally:
         settings.PINATA_JWT = orig_jwt
+
+
+def test_p5_ipfs_cid_authorization_and_cache_eviction():
+    import base64
+    import hashlib
+    import uuid
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.services import ipfs_service
+
+    client_a = TestClient(app)
+    reg_a = client_a.post("/auth/register", json={
+        "name": "IPFS Owner",
+        "email": f"ipfs_a_{uuid.uuid4().hex[:8]}@example.com",
+        "password": "IpfsOwnerPass#2026",
+        "role": "patient",
+    })
+    assert reg_a.status_code == 201
+    headers_a = {"X-CSRF-Token": client_a.cookies.get("csrf_token")}
+
+    client_b = TestClient(app)
+    reg_b = client_b.post("/auth/register", json={
+        "name": "IPFS Intruder",
+        "email": f"ipfs_b_{uuid.uuid4().hex[:8]}@example.com",
+        "password": "IpfsOtherPass#2026",
+        "role": "patient",
+    })
+    assert reg_b.status_code == 201
+
+    client_doc = TestClient(app)
+    reg_doc = client_doc.post("/auth/register", json={
+        "name": "IPFS Doctor",
+        "email": f"ipfs_d_{uuid.uuid4().hex[:8]}@example.com",
+        "password": "IpfsDocPass#2026",
+        "role": "doctor",
+    })
+    assert reg_doc.status_code == 201
+
+    record_id = str(uuid.uuid4())
+    from app.services.crypto_service import compute_canonical_package_hash
+    package = {
+        "version": 1,
+        "record_id": record_id,
+        "algorithm": "AES-256-GCM",
+        "iv": base64.b64encode(b"123456789012").decode("ascii"),
+        "ciphertext": base64.b64encode(b"encrypted-ipfs-payload-bytes").decode("ascii"),
+    }
+    payload = {
+        "record_id": record_id,
+        "filename": "ipfs_auth_check.pdf",
+        "file_type": "application/pdf",
+        "file_size": 12,
+        "package": package,
+        "package_hash": compute_canonical_package_hash(package),
+    }
+    up = client_a.post("/records/upload", json=payload, headers=headers_a)
+    assert up.status_code == 201
+    cid = up.json()["ipfs_cid"]
+
+    res_owner = client_a.get(f"/records/ipfs/{cid}")
+    assert res_owner.status_code == 200
+    assert res_owner.json()["ciphertext"] == package["ciphertext"]
+
+    assert client_b.get(f"/records/ipfs/{cid}").status_code == 403
+    assert client_doc.get(f"/records/ipfs/{cid}").status_code == 403
+    assert client_a.get("/records/ipfs/invalid-cid-format").status_code == 400
+    b58_alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    digest_num = int.from_bytes(b"\x12\x20" + hashlib.sha256(b"unused-record-blob-never-stored").digest(), "big")
+    b58_chars = []
+    while digest_num > 0:
+        digest_num, rem = divmod(digest_num, 58)
+        b58_chars.append(b58_alphabet[rem])
+    missing_cid = "".join(reversed(b58_chars))
+    assert client_a.get(f"/records/ipfs/{missing_cid}").status_code == 403
+
+    assert cid in ipfs_service._memory_ipfs_blobs
+    del_res = client_a.delete(f"/records/{record_id}", headers=headers_a)
+    assert del_res.status_code == 200
+    assert cid not in ipfs_service._memory_ipfs_blobs
+    assert client_a.get(f"/records/ipfs/{cid}").status_code == 403
+
+
+def test_production_ipfs_requires_pinata_no_silent_local_fallback(monkeypatch):
+    """When local fallback is disabled without Pinata JWT, IPFS pinning fails loudly instead of faking CID."""
+    import uuid
+    import pytest
+    from app.services import ipfs_service
+
+    monkeypatch.setattr(ipfs_service.settings, "ALLOW_LOCAL_IPFS_FALLBACK", False)
+    monkeypatch.setattr(ipfs_service.settings, "PINATA_JWT", "")
+    with pytest.raises(RuntimeError):
+        ipfs_service.pin_package_to_ipfs({"version": 1, "record_id": str(uuid.uuid4())}, str(uuid.uuid4()))
+
+
+def test_production_settings_reject_default_hardhat_signer():
+    """Production Settings validator rejects known public Hardhat test private keys."""
+    import pytest
+    from app.config import Settings
+
+    with pytest.raises(ValueError) as exc_info:
+        Settings(
+            ENVIRONMENT="production",
+            JWT_SECRET_KEY="P" * 48,
+            MONGO_URI="mongodb://localhost:27017",
+            ALLOW_INMEMORY_DB_FALLBACK=False,
+            ALLOW_LOCAL_IPFS_FALLBACK=False,
+            PINATA_JWT="test-pinata-jwt",
+            COOKIE_SECURE=True,
+            CORS_ORIGINS="https://medchain.example",
+            RELAYER_PRIVATE_KEY="0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+            ALLOW_DEMO_ACCOUNTS=False,
+        )
+    assert "RELAYER_PRIVATE_KEY" in str(exc_info.value)

@@ -1,24 +1,55 @@
-from typing import Optional, Dict, Any, List
-from pydantic import BaseModel, EmailStr, Field
+from typing import Optional, Any
+from pydantic import BaseModel, EmailStr, Field, field_validator
+
+VALID_BLOOD_GROUPS = {"A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"}
 
 class UserRegister(BaseModel):
     name: str = Field(..., min_length=2, max_length=100)
     email: EmailStr
     password: str = Field(..., min_length=8, max_length=128)
     role: str = Field(..., pattern="^(patient|doctor)$")
-    specialization: Optional[str] = None
-    license_number: Optional[str] = None
-    hospital_affiliation: Optional[str] = None
-    hospital_name: Optional[str] = None
-    date_of_birth: Optional[str] = None
-    dob: Optional[str] = None
-    blood_group: Optional[str] = None
-    phone: Optional[str] = None
-    gender: Optional[str] = None
+    specialization: Optional[str] = Field(None, max_length=100)
+    license_number: Optional[str] = Field(None, max_length=50)
+    hospital_affiliation: Optional[str] = Field(None, max_length=120)
+    hospital_name: Optional[str] = Field(None, max_length=120)
+    date_of_birth: Optional[str] = Field(None, max_length=25)
+    dob: Optional[str] = Field(None, max_length=25)
+    blood_group: Optional[str] = Field(None, max_length=10)
+    phone: Optional[str] = Field(None, max_length=25)
+    gender: Optional[str] = Field(None, max_length=30)
+
+    @field_validator(
+        "specialization",
+        "license_number",
+        "hospital_affiliation",
+        "hospital_name",
+        "date_of_birth",
+        "dob",
+        "phone",
+        "gender",
+    )
+    @classmethod
+    def strip_optional_text(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned if cleaned else None
+
+    @field_validator("blood_group")
+    @classmethod
+    def validate_optional_blood_group(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip().upper()
+        if not cleaned:
+            return None
+        if cleaned not in VALID_BLOOD_GROUPS:
+            raise ValueError("Invalid blood group format. Permitted values: A+, A-, B+, B-, AB+, AB-, O+, O-.")
+        return cleaned
 
 class UserLogin(BaseModel):
     email: EmailStr
-    password: str
+    password: str = Field(..., min_length=1, max_length=128)
 
 class UserProfileUpdateRequest(BaseModel):
     name: Optional[str] = Field(None, min_length=2, max_length=100)
@@ -108,3 +139,19 @@ class SecurityPostureResponse(BaseModel):
     lockout_policy: LockoutPolicyInfo = Field(default_factory=LockoutPolicyInfo)
     session_policy: SessionPolicyInfo = Field(default_factory=SessionPolicyInfo)
     csrf_policy: CsrfPolicyInfo = Field(default_factory=CsrfPolicyInfo)
+
+    @classmethod
+    def from_settings(cls, settings_obj: Any) -> "SecurityPostureResponse":
+        return cls(
+            password_policy=PasswordPolicyInfo(),
+            lockout_policy=LockoutPolicyInfo(
+                max_failed_attempts=settings_obj.LOGIN_MAX_FAILURES,
+                lockout_duration_minutes=settings_obj.LOCKOUT_MINUTES,
+            ),
+            session_policy=SessionPolicyInfo(
+                jwt_algorithm=settings_obj.JWT_ALGORITHM,
+                access_token_expire_minutes=settings_obj.ACCESS_TOKEN_EXPIRE_MINUTES,
+                cookie_secure=settings_obj.COOKIE_SECURE,
+            ),
+            csrf_policy=CsrfPolicyInfo(),
+        )

@@ -1,3 +1,5 @@
+import { API_BASE_URL } from '../config/constants';
+
 export function getCookie(name) {
   const value = `; ${document.cookie}`;
   const parts = value.split(`; ${name}=`);
@@ -18,11 +20,7 @@ export function getCsrfToken() {
   return null;
 }
 
-export const BASE_URL = (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.VITE_API_BASE_URL)
-  ? import.meta.env.VITE_API_BASE_URL
-  : (typeof window !== 'undefined' && window.location.hostname === '127.0.0.1'
-    ? 'http://127.0.0.1:8000'
-    : 'http://localhost:8000');
+export const BASE_URL = API_BASE_URL;
 
 async function request(path, options = {}) {
   const url = `${BASE_URL}${path}`;
@@ -69,6 +67,8 @@ async function request(path, options = {}) {
     }
     const error = new Error(errorMsg);
     error.status = response.status;
+    error.detail = errorMsg;
+    error.response = { status: response.status, data: { detail: errorMsg } };
     throw error;
   }
 

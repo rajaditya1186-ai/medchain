@@ -1,9 +1,13 @@
 import React, { useState } from 'react';
-import { X, KeyRound, Download, Upload, AlertCircle, CheckCircle2, Shield, Lock, Trash2 } from 'lucide-react';
+import { KeyRound, Download, Upload, Shield, Lock, Trash2 } from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
 import { exportVaultBackup, restoreVaultBackup } from '../utils/vaultBackup';
 import { clearKeyVault } from '../utils/keyVault';
+import { Modal, TabNav, AlertBanner, ConfirmModal } from './ui';
 
-export default function VaultBackupModal({ isOpen, onClose, onVaultUpdated }) {
+export default function VaultBackupModal({ isOpen, onClose, onVaultUpdated, ownerId = null, ownedRecordIds = null }) {
+  const { user } = useAuth();
+  const effectiveOwnerId = ownerId ?? user?.id ?? null;
   const [tab, setTab] = useState('export');
   const [exportPassphrase, setExportPassphrase] = useState('');
   const [confirmPassphrase, setConfirmPassphrase] = useState('');
@@ -13,6 +17,7 @@ export default function VaultBackupModal({ isOpen, onClose, onVaultUpdated }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [success, setSuccess] = useState(null);
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
 
   if (!isOpen) return null;
 
@@ -39,7 +44,10 @@ export default function VaultBackupModal({ isOpen, onClose, onVaultUpdated }) {
 
     setLoading(true);
     try {
-      const backupPackage = await exportVaultBackup(exportPassphrase);
+      const backupPackage = await exportVaultBackup(exportPassphrase, {
+        ownerId: effectiveOwnerId,
+        ownedRecordIds
+      });
       const jsonStr = JSON.stringify(backupPackage, null, 2);
       const blob = new Blob([jsonStr], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
@@ -49,7 +57,7 @@ export default function VaultBackupModal({ isOpen, onClose, onVaultUpdated }) {
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
 
       setSuccess(`Exported vault backup containing ${backupPackage.key_count} record key(s).`);
       setExportPassphrase('');
@@ -62,7 +70,7 @@ export default function VaultBackupModal({ isOpen, onClose, onVaultUpdated }) {
   };
 
   const handleFileChange = (e) => {
-    const file = e.target.files[0];
+    const file = e.target.files?.[0];
     if (!file) return;
     setRestoreFile(file);
     const reader = new FileReader();
@@ -89,7 +97,9 @@ export default function VaultBackupModal({ isOpen, onClose, onVaultUpdated }) {
 
     setLoading(true);
     try {
-      const result = await restoreVaultBackup(restoreFileContent, restorePassphrase);
+      const result = await restoreVaultBackup(restoreFileContent, restorePassphrase, {
+        ownerId: effectiveOwnerId
+      });
       setSuccess(`Successfully restored ${result.restoredCount} record key(s) into browser vault.`);
       setRestorePassphrase('');
       setRestoreFile(null);
@@ -102,15 +112,18 @@ export default function VaultBackupModal({ isOpen, onClose, onVaultUpdated }) {
     }
   };
 
-  const handleClearVault = async () => {
-    if (!window.confirm('Are you sure you want to completely erase all keys in your browser key vault?')) {
-      return;
-    }
+  const handleClearVault = () => {
+    setConfirmClearOpen(true);
+  };
+
+  const executeClearVault = async () => {
     setLoading(true);
     setError(null);
+    setSuccess(null);
     try {
-      await clearKeyVault();
+      await clearKeyVault(effectiveOwnerId, ownedRecordIds);
       setSuccess('Browser Key Vault was successfully cleared (0 keys).');
+      setConfirmClearOpen(false);
       if (onVaultUpdated) onVaultUpdated();
     } catch (err) {
       setError(err.message || 'Failed to clear key vault.');
@@ -119,208 +132,173 @@ export default function VaultBackupModal({ isOpen, onClose, onVaultUpdated }) {
     }
   };
 
+  const tabs = [
+    { id: 'export', label: 'Export Backup (.medchain-vault.json)' },
+    { id: 'restore', label: 'Restore Vault' },
+    { id: 'clear', label: 'Reset / Clear Vault' }
+  ];
+
   return (
-    <div className="modal-backdrop" onClick={onClose} role="dialog" aria-modal="true" aria-labelledby="vault-modal-title">
-      <div className="modal-card" style={{ maxWidth: '540px' }} onClick={(e) => e.stopPropagation()}>
-        <div className="modal-header">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <div className="icon-badge icon-badge-teal">
-              <KeyRound size={20} />
-            </div>
-            <div>
-              <h2 id="vault-modal-title" style={{ fontSize: '1.125rem', fontWeight: 600, margin: 0, color: 'var(--text)' }}>
-                Client-Side Key Vault Management
-              </h2>
-              <p style={{ margin: 0, fontSize: '0.8125rem', color: 'var(--text-muted)' }}>
-                PBKDF2-SHA-256 (310,000 iters) + AES-256-GCM
-              </p>
-            </div>
+    <>
+      <Modal
+        isOpen={isOpen}
+        onClose={onClose}
+        title="Client-Side Key Vault Management"
+        subtitle="PBKDF2-SHA-256 (310,000 iters) + AES-256-GCM"
+        titleId="vault-modal-title"
+        icon={KeyRound}
+        iconTone="teal"
+        maxWidth="560px"
+        closeLabel="Close dialog"
+        closeDisabled={loading || confirmClearOpen}
+      >
+      <TabNav tabs={tabs} activeTab={tab} onChange={handleTabChange} className="vault-tab-nav" />
+
+      {error && (
+        <AlertBanner variant="danger">
+          {error}
+        </AlertBanner>
+      )}
+
+      {success && (
+        <AlertBanner variant="success" role="status">
+          {success}
+        </AlertBanner>
+      )}
+
+      {tab === 'export' && (
+        <form key="export-vault-form" onSubmit={handleExport}>
+          <AlertBanner variant="info" icon={Shield} role="note">
+            Your encryption keys are derived with a 256-bit key using PBKDF2 (310,000 iterations). If you lose this passphrase, your backed-up medical records cannot be decrypted.
+          </AlertBanner>
+
+          <div className="form-group" style={{ marginTop: '16px' }}>
+            <label htmlFor="vault-export-pass" className="form-label">
+              Encryption Passphrase (min 8 chars)
+            </label>
+            <input
+              id="vault-export-pass"
+              type="password"
+              className="input-field"
+              value={exportPassphrase}
+              onChange={(e) => setExportPassphrase(e.target.value)}
+              placeholder="Enter strong backup passphrase"
+              required
+            />
           </div>
-          <button className="btn-icon" onClick={onClose} aria-label="Close dialog">
-            <X size={18} />
-          </button>
+
+          <div className="form-group">
+            <label htmlFor="vault-export-confirm" className="form-label">
+              Confirm Passphrase
+            </label>
+            <input
+              id="vault-export-confirm"
+              type="password"
+              className="input-field"
+              value={confirmPassphrase}
+              onChange={(e) => setConfirmPassphrase(e.target.value)}
+              placeholder="Repeat passphrase"
+              required
+            />
+          </div>
+
+          <div className="action-row" style={{ width: '100%' }}>
+            <button type="button" className="btn btn-secondary" onClick={onClose}>
+              Cancel
+            </button>
+            <button type="submit" className="btn btn-primary" disabled={loading} aria-busy={loading}>
+              <Download size={16} aria-hidden="true" />
+              <span>{loading ? 'Deriving Key...' : 'Export .medchain-vault.json'}</span>
+            </button>
+          </div>
+        </form>
+      )}
+
+      {tab === 'restore' && (
+        <form key="restore-vault-form" onSubmit={handleRestore}>
+          <AlertBanner variant="teal" icon={Lock} role="note">
+            Select your exported <code className="font-mono">.medchain-vault.json</code> backup file and provide the original passphrase used during export.
+          </AlertBanner>
+
+          <div className="form-group" style={{ marginTop: '16px' }}>
+            <label htmlFor="vault-restore-file" className="form-label">
+              Select Backup File (.medchain-vault.json)
+            </label>
+            <input
+              id="vault-restore-file"
+              type="file"
+              accept=".json,.medchain-vault.json"
+              onChange={handleFileChange}
+              className="form-input"
+              required
+            />
+            {restoreFile && (
+              <span className="profile-field-hint">Selected: {restoreFile.name}</span>
+            )}
+          </div>
+
+          <div className="form-group">
+            <label htmlFor="vault-restore-pass" className="form-label">
+              Backup Passphrase
+            </label>
+            <input
+              id="vault-restore-pass"
+              type="password"
+              className="input-field"
+              value={restorePassphrase}
+              onChange={(e) => setRestorePassphrase(e.target.value)}
+              placeholder="Enter vault passphrase"
+              required
+            />
+          </div>
+
+          <div className="action-row" style={{ width: '100%' }}>
+            <button type="button" className="btn btn-secondary" onClick={onClose}>
+              Cancel
+            </button>
+            <button type="submit" className="btn btn-primary" disabled={loading} aria-busy={loading}>
+              <Upload size={16} aria-hidden="true" />
+              <span>{loading ? 'Decrypting Vault...' : 'Restore Keys to Browser'}</span>
+            </button>
+          </div>
+        </form>
+      )}
+
+      {tab === 'clear' && (
+        <div className="dashboard-stack">
+          <AlertBanner variant="danger">
+            <strong>Permanent Local Action:</strong> Clearing the key vault will delete all AES-256 keys stored in this browser's IndexedDB (<code className="font-mono">medchain_vault</code>). If your files are still stored remotely and you have not exported a backup, they will become permanently unreadable.
+          </AlertBanner>
+
+          <div className="action-row" style={{ width: '100%' }}>
+            <button type="button" className="btn btn-secondary" onClick={onClose}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger-outline"
+              onClick={handleClearVault}
+              disabled={loading}
+              aria-busy={loading}
+            >
+              <Trash2 size={16} aria-hidden="true" />
+              <span>Clear All Stored Keys Now</span>
+            </button>
+          </div>
         </div>
+      )}
+      </Modal>
 
-        <div style={{ display: 'flex', borderBottom: '1px solid var(--border)', padding: '0 24px' }}>
-          <button
-            onClick={() => handleTabChange('export')}
-            style={{
-              padding: '12px 16px',
-              background: 'none',
-              border: 'none',
-              borderBottom: tab === 'export' ? '2px solid var(--primary)' : '2px solid transparent',
-              color: tab === 'export' ? 'var(--primary)' : 'var(--text-muted)',
-              fontWeight: 600,
-              fontSize: '0.875rem',
-              cursor: 'pointer'
-            }}
-          >
-            Export Backup (.medchain-vault.json)
-          </button>
-          <button
-            onClick={() => handleTabChange('restore')}
-            style={{
-              padding: '12px 16px',
-              background: 'none',
-              border: 'none',
-              borderBottom: tab === 'restore' ? '2px solid var(--primary)' : '2px solid transparent',
-              color: tab === 'restore' ? 'var(--primary)' : 'var(--text-muted)',
-              fontWeight: 600,
-              fontSize: '0.875rem',
-              cursor: 'pointer'
-            }}
-          >
-            Restore Vault
-          </button>
-          <button
-            onClick={() => handleTabChange('clear')}
-            style={{
-              padding: '12px 16px',
-              background: 'none',
-              border: 'none',
-              borderBottom: tab === 'clear' ? '2px solid var(--danger, #EF4444)' : '2px solid transparent',
-              color: tab === 'clear' ? 'var(--danger-text, #DC2626)' : 'var(--text-muted)',
-              fontWeight: 600,
-              fontSize: '0.875rem',
-              cursor: 'pointer'
-            }}
-          >
-            Reset / Clear Vault
-          </button>
-        </div>
-
-        <div className="modal-body" style={{ padding: '20px 24px' }}>
-          {error && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 14px', borderRadius: '8px', background: 'rgba(220, 38, 38, 0.08)', color: 'var(--danger-text)', marginBottom: '16px', fontSize: '0.875rem' }}>
-              <AlertCircle size={16} />
-              <span>{error}</span>
-            </div>
-          )}
-
-          {success && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 14px', borderRadius: '8px', background: 'rgba(22, 163, 74, 0.08)', color: 'var(--success-text)', marginBottom: '16px', fontSize: '0.875rem' }}>
-              <CheckCircle2 size={16} />
-              <span>{success}</span>
-            </div>
-          )}
-
-          {tab === 'export' ? (
-            <form key="export-vault-form" onSubmit={handleExport}>
-              <div style={{ padding: '12px 14px', background: 'var(--surface-muted)', borderRadius: '8px', marginBottom: '16px', fontSize: '0.8125rem', color: 'var(--text-muted)', lineHeight: 1.5 }}>
-                <Shield size={16} style={{ display: 'inline', verticalAlign: 'text-bottom', marginRight: '6px', color: 'var(--primary)' }} />
-                Your encryption keys are derived with a 256-bit key using PBKDF2 (310,000 iterations). If you lose this passphrase, your backed-up medical records cannot be decrypted.
-              </div>
-
-              <div style={{ marginBottom: '14px' }}>
-                <label style={{ display: 'block', fontSize: '0.8125rem', fontWeight: 500, color: 'var(--text)', marginBottom: '6px' }}>
-                  Encryption Passphrase (min 8 chars)
-                </label>
-                <input
-                  type="password"
-                  className="input-field"
-                  value={exportPassphrase}
-                  onChange={(e) => setExportPassphrase(e.target.value)}
-                  placeholder="Enter strong backup passphrase"
-                  required
-                />
-              </div>
-
-              <div style={{ marginBottom: '20px' }}>
-                <label style={{ display: 'block', fontSize: '0.8125rem', fontWeight: 500, color: 'var(--text)', marginBottom: '6px' }}>
-                  Confirm Passphrase
-                </label>
-                <input
-                  type="password"
-                  className="input-field"
-                  value={confirmPassphrase}
-                  onChange={(e) => setConfirmPassphrase(e.target.value)}
-                  placeholder="Repeat passphrase"
-                  required
-                />
-              </div>
-
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
-                <button type="button" className="btn btn-secondary" onClick={onClose}>
-                  Cancel
-                </button>
-                <button type="submit" className="btn btn-primary" disabled={loading} aria-busy={loading}>
-                  <Download size={16} />
-                  <span>{loading ? 'Deriving Key...' : 'Export .medchain-vault.json'}</span>
-                </button>
-              </div>
-            </form>
-          ) : (
-            <form key="restore-vault-form" onSubmit={handleRestore}>
-              <div style={{ padding: '12px 14px', background: 'var(--surface-muted)', borderRadius: '8px', marginBottom: '16px', fontSize: '0.8125rem', color: 'var(--text-muted)', lineHeight: 1.5 }}>
-                <Lock size={16} style={{ display: 'inline', verticalAlign: 'text-bottom', marginRight: '6px', color: 'var(--teal)' }} />
-                Select your exported <code style={{ fontFamily: 'var(--font-mono)' }}>.medchain-vault.json</code> backup file and provide the original passphrase used during export.
-              </div>
-
-              <div style={{ marginBottom: '14px' }}>
-                <label style={{ display: 'block', fontSize: '0.8125rem', fontWeight: 500, color: 'var(--text)', marginBottom: '6px' }}>
-                  Select Backup File (.medchain-vault.json)
-                </label>
-                <input
-                  type="file"
-                  accept=".json,.medchain-vault.json"
-                  onChange={handleFileChange}
-                  style={{ display: 'block', width: '100%', fontSize: '0.875rem' }}
-                  required
-                />
-              </div>
-
-              <div style={{ marginBottom: '20px' }}>
-                <label style={{ display: 'block', fontSize: '0.8125rem', fontWeight: 500, color: 'var(--text)', marginBottom: '6px' }}>
-                  Backup Passphrase
-                </label>
-                <input
-                  type="password"
-                  className="input-field"
-                  value={restorePassphrase}
-                  onChange={(e) => setRestorePassphrase(e.target.value)}
-                  placeholder="Enter vault passphrase"
-                  required
-                />
-              </div>
-
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
-                <button type="button" className="btn btn-secondary" onClick={onClose}>
-                  Cancel
-                </button>
-                <button type="submit" className="btn btn-primary" disabled={loading} aria-busy={loading}>
-                  <Upload size={16} />
-                  <span>{loading ? 'Decrypting Vault...' : 'Restore Keys to Browser'}</span>
-                </button>
-              </div>
-            </form>
-          )}
-
-          {tab === 'clear' && (
-            <div style={{ padding: '8px 0' }}>
-              <div style={{ padding: '14px 16px', background: 'rgba(239, 68, 68, 0.08)', border: '1px solid rgba(239, 68, 68, 0.25)', borderRadius: '8px', color: 'var(--danger-text, #B91C1C)', fontSize: '0.875rem', lineHeight: 1.5, marginBottom: '20px' }}>
-                <AlertCircle size={18} style={{ display: 'inline', verticalAlign: 'text-bottom', marginRight: '6px' }} />
-                <strong>Permanent Local Action:</strong> Clearing the key vault will delete all AES-256 keys stored in this browser's IndexedDB (<code style={{ fontFamily: 'var(--font-mono)' }}>medchain_vault</code>). If your files are still in the cloud and you have not exported a backup, they will become permanently unreadable.
-              </div>
-
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
-                <button type="button" className="btn btn-secondary" onClick={onClose}>
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  style={{ color: 'var(--danger-text, #DC2626)', borderColor: 'rgba(239, 68, 68, 0.4)', fontWeight: 600 }}
-                  onClick={handleClearVault}
-                  disabled={loading}
-                >
-                  <Trash2 size={16} />
-                  <span>Clear All Stored Keys Now</span>
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
-      </div>
-    </div>
+      <ConfirmModal
+        isOpen={confirmClearOpen}
+        onClose={() => setConfirmClearOpen(false)}
+        onConfirm={executeClearVault}
+        title="Clear All Stored Keys"
+        message="Are you sure you want to completely erase all keys in your browser key vault?"
+        confirmLabel="Erase Key Vault"
+        variant="danger"
+        busy={loading}
+      />
+    </>
   );
 }

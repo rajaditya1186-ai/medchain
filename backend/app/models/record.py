@@ -15,6 +15,7 @@ class RecordUploadRequest(BaseModel):
     file_size: Optional[int] = None
     package: EncryptedPackageModel
     package_hash: Optional[str] = None
+    emergency_envelope: Optional[Union[Dict[str, Any], str]] = None
 
 class RecordResponse(BaseModel):
     id: str
@@ -30,6 +31,10 @@ class RecordResponse(BaseModel):
     uploaded_at: str
     status: str
     package: Optional[Dict[str, Any]] = None
+    access_type: Optional[str] = None
+    grant_expires_at: Optional[int] = None
+    key_envelopes: Optional[List[Dict[str, Any]]] = None
+    emergency_grants: Optional[List[Dict[str, Any]]] = None
 
 class RecordPackageResponse(BaseModel):
     record_id: str
@@ -45,12 +50,6 @@ class StorageStatsResponse(BaseModel):
     storage_backend: str
     gateway_reachable: bool
     gateway_url: Optional[str] = None
-
-class RawValidationResponse(BaseModel):
-    valid: bool
-    sanitized_filename: str
-    file_type: Optional[str] = None
-    file_size: Optional[int] = None
 
 class CryptoParameterReportResponse(BaseModel):
     report_name: str = "Crypto Parameter Report"

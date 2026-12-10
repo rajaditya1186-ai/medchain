@@ -1,45 +1,48 @@
-import React, { useState, useEffect } from 'react';
-import { 
-  KeyRound, 
-  ShieldCheck, 
-  Lock, 
-  Clock, 
-  AlertCircle, 
-  FileText, 
-  Download, 
-  Send, 
-  RefreshCw, 
-  Check, 
-  AlertTriangle, 
-  X,
+import React, { useState, useEffect, useRef } from 'react';
+import {
+  KeyRound,
+  ShieldCheck,
+  Lock,
+  Clock,
+  FileText,
+  Download,
+  Send,
+  RefreshCw,
+  AlertTriangle,
   Sparkles,
   ExternalLink,
   Activity,
-  ChevronRight
+  Siren,
+  Heart,
+  Phone,
+  X,
+  Image as ImageIcon
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { useToast } from '../context/ToastContext';
 import { apiClient } from '../api/client';
-import { formatDoctorName, formatBytes } from '../utils/formatters';
-import { 
-  generateAndStoreDoctorKeys, 
-  getDoctorPrivateKey, 
-  getDoctorPublicKeyInfo, 
-  unwrapRecordKey 
+import { formatDoctorName, formatBytes, formatRemainingCountdown, parseExpiresAtMs } from '../utils/formatters';
+import {
+  generateAndStoreDoctorKeys,
+  getDoctorPrivateKey,
+  getDoctorPublicKeyInfo,
+  unwrapRecordKey
 } from '../utils/keyVault';
-import { decryptPackage } from '../utils/crypto';
+import { decryptAuthorizedRecordPackage } from '../utils/crypto';
 import VitalsTrendChart from '../components/VitalsTrendChart';
 import BreakGlassModal from '../components/BreakGlassModal';
-import { getEtaPrivateKey } from '../utils/etaKey';
+import BentoMetrics from '../components/BentoMetrics';
+import { TabNav, EmptyState, SkeletonTable, AlertBanner, Modal } from '../components/ui';
+import { getEtaPrivateKey, storeEtaPrivateKeyPem } from '../utils/etaKey';
+import { preloadZkpArtifacts } from '../utils/snarkjsLoader';
 
 export default function DoctorDashboard() {
-  const { user } = useAuth();
+  const { user, updateProfileState } = useAuth();
+  const { showToast } = useToast();
   const [activeTab, setActiveTab] = useState('records');
-  const [loading, setLoading] = useState(false);
-  const [toast, setToast] = useState(null);
 
   const [hasRegisteredKey, setHasRegisteredKey] = useState(false);
   const [keyFingerprint, setKeyFingerprint] = useState('');
-  const [keyRegisteredAt, setKeyRegisteredAt] = useState('');
   const [generatingKey, setGeneratingKey] = useState(false);
   const [showReplaceModal, setShowReplaceModal] = useState(false);
 
@@ -57,32 +60,60 @@ export default function DoctorDashboard() {
   const [decryptedFileUrl, setDecryptedFileUrl] = useState(null);
   const [decryptedFilename, setDecryptedFilename] = useState('');
   const [decryptedMime, setDecryptedMime] = useState('');
-  const [decryptError, setDecryptError] = useState(null);
+  const [emergencyPatientContext, setEmergencyPatientContext] = useState(null);
+
+  useEffect(() => {
+    preloadZkpArtifacts().catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (decryptedFileUrl) {
+        URL.revokeObjectURL(decryptedFileUrl);
+      }
+    };
+  }, [decryptedFileUrl]);
+
+  const handleImportEtaKey = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) {
+      return;
+    }
+    try {
+      const pemText = await file.text();
+      if (!storeEtaPrivateKeyPem(pemText)) {
+        throw new Error('File is not a PKCS#8 private key PEM.');
+      }
+      showToast('Emergency Triage (ETA) private key imported into session key store.', 'success');
+    } catch (err) {
+      showToast(err.message || 'Invalid ETA PKCS#8 private key PEM file.', 'error');
+    }
+  };
 
   const [aiSelectedRecord, setAiSelectedRecord] = useState(null);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiSummary, setAiSummary] = useState(null);
   const [aiAnomalies, setAiAnomalies] = useState(null);
   const [aiError, setAiError] = useState(null);
+  const [aiBatchResults, setAiBatchResults] = useState([]);
+  const [aiBatchProgress, setAiBatchProgress] = useState(null);
   const [showBreakGlassModal, setShowBreakGlassModal] = useState(false);
   const [breakGlassRecordId, setBreakGlassRecordId] = useState('');
-
-  const showToast = (message, type = 'success') => {
-    setToast({ message, type });
-    setTimeout(() => setToast(null), 4500);
-  };
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const aiRunIdRef = useRef(0);
 
   const checkLocalAndServerKeys = async () => {
     try {
-      const localKeyInfo = await getDoctorPublicKeyInfo();
+      const localKeyInfo = await getDoctorPublicKeyInfo(user?.id ?? null, user?.public_key_fingerprint ?? null);
       if (localKeyInfo?.fingerprint) {
         setKeyFingerprint(localKeyInfo.fingerprint);
-        setKeyRegisteredAt(localKeyInfo.createdAt);
         setHasRegisteredKey(true);
       } else if (user?.public_key_fingerprint) {
         setKeyFingerprint(user.public_key_fingerprint);
         setHasRegisteredKey(true);
       } else {
+        setKeyFingerprint(null);
         setHasRegisteredKey(false);
       }
     } catch (err) {
@@ -120,16 +151,58 @@ export default function DoctorDashboard() {
     fetchRequests();
   }, [user]);
 
+  useEffect(() => {
+    if (authorizedRecords.length === 0 && !inspectRecord && !aiSelectedRecord && aiBatchResults.length === 0) {
+      return undefined;
+    }
+    const timer = setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [authorizedRecords.length, inspectRecord, aiSelectedRecord, aiBatchResults.length]);
+
+  useEffect(() => {
+    const expiredRecords = authorizedRecords.filter((rec) => {
+      const expMs = parseExpiresAtMs(rec.grant_expires_at);
+      return expMs !== null && expMs <= nowMs;
+    });
+    if (expiredRecords.length === 0) {
+      return;
+    }
+    const expiredIds = new Set(expiredRecords.map((rec) => rec.record_id || rec.id));
+    setAuthorizedRecords((prev) => prev.filter((rec) => !expiredIds.has(rec.record_id || rec.id)));
+    if (inspectRecord && expiredIds.has(inspectRecord.record_id || inspectRecord.id)) {
+      if (decryptedFileUrl) {
+        URL.revokeObjectURL(decryptedFileUrl);
+      }
+      setDecryptedFileUrl(null);
+      setDecryptedFilename('');
+      setDecryptedMime('');
+      setInspectRecord(null);
+    }
+    if (aiSelectedRecord && expiredIds.has(aiSelectedRecord.record_id || aiSelectedRecord.id)) {
+      setAiSelectedRecord(null);
+      setAiSummary(null);
+      setAiAnomalies(null);
+      setAiError(null);
+    }
+    if (aiBatchResults.length > 0) {
+      setAiBatchResults((prev) => prev.filter((item) => !expiredIds.has(item.record?.record_id || item.record?.id)));
+    }
+    showToast('Access window expired; document access has been disabled.', 'warning');
+  }, [nowMs, authorizedRecords, inspectRecord, aiSelectedRecord, aiBatchResults.length, decryptedFileUrl, showToast]);
+
   const handleGenerateAndRegisterKey = async () => {
     setGeneratingKey(true);
     try {
-      const keyInfo = await generateAndStoreDoctorKeys();
-      const res = await apiClient.post('/users/me/public-key', {
-        public_key: keyInfo.spkiBase64
-      });
+      const keyInfo = await generateAndStoreDoctorKeys(user?.id ?? null, (spkiBase64) =>
+        apiClient.post('/users/me/public-key', { public_key: spkiBase64 })
+      );
+      const res = keyInfo.registration || {};
+      const registeredFingerprint = res.public_key_fingerprint || keyInfo.fingerprint;
 
-      setKeyFingerprint(res.public_key_fingerprint || keyInfo.fingerprint);
-      setKeyRegisteredAt(res.registered_at || keyInfo.createdAt);
+      updateProfileState({ public_key: keyInfo.spkiBase64, public_key_fingerprint: registeredFingerprint });
+      setKeyFingerprint(registeredFingerprint);
       setHasRegisteredKey(true);
       setShowReplaceModal(false);
       showToast('RSA-OAEP-2048 keypair generated and public key registered.', 'success');
@@ -165,31 +238,19 @@ export default function DoctorDashboard() {
 
   const handleDecryptAndOpen = async (record) => {
     setDecryptingRecordId(record.id || record.record_id);
-    setDecryptError(null);
+    if (decryptedFileUrl) {
+      URL.revokeObjectURL(decryptedFileUrl);
+    }
     setDecryptedFileUrl(null);
 
     try {
       const recId = record.record_id || record.id;
-      const resData = await apiClient.get(`/records/${recId}/package`);
-      const { package: pkg, envelope } = resData;
-
-      if (!envelope || !envelope.wrapped_key) {
-        throw new Error('No recipient key envelope found for your doctor account on this record.');
-      }
-
-      let unwrappedAesKey;
-      if (envelope.recipient_user_id === 'emergency_triage' || Boolean(envelope.eta_key_fingerprint)) {
-        const etaPrivKey = await getEtaPrivateKey();
-        unwrappedAesKey = await unwrapRecordKey(envelope.wrapped_key, etaPrivKey);
-      } else {
-        const rsaPrivKey = await getDoctorPrivateKey();
-        if (!rsaPrivKey) {
-          throw new Error('Your RSA private key was not found in this browser. Please generate and register a new keypair.');
-        }
-        unwrappedAesKey = await unwrapRecordKey(envelope.wrapped_key, rsaPrivKey);
-      }
-
-      const plaintextBytes = await decryptPackage(pkg, unwrappedAesKey);
+      const { plaintextBytes } = await decryptAuthorizedRecordPackage(recId, {
+        apiClient,
+        getDoctorPrivateKey: () => getDoctorPrivateKey(user?.id ?? null, user?.public_key_fingerprint ?? null),
+        getEtaPrivateKey,
+        unwrapRecordKey
+      });
 
       let mimeType = record.file_type;
       if (!mimeType || mimeType === 'application/octet-stream') {
@@ -213,7 +274,6 @@ export default function DoctorDashboard() {
       showToast('Record decrypted locally in memory.', 'success');
     } catch (err) {
       const msg = err.response?.data?.detail || err.message || 'Decryption failed';
-      setDecryptError(msg);
       showToast(msg, 'error');
     } finally {
       setDecryptingRecordId(null);
@@ -222,7 +282,11 @@ export default function DoctorDashboard() {
 
   const handleRunAiInsights = async (record) => {
     const recId = record.record_id || record.id;
+    const runId = ++aiRunIdRef.current;
+    const isCurrentRun = () => runId === aiRunIdRef.current;
     setAiSelectedRecord(record);
+    setAiBatchResults([]);
+    setAiBatchProgress(null);
     setActiveTab('ai');
     setAiLoading(true);
     setAiError(null);
@@ -230,25 +294,12 @@ export default function DoctorDashboard() {
     setAiAnomalies(null);
 
     try {
-      const resPackage = await apiClient.get(`/records/${recId}/package`);
-      const { package: pkg, envelope } = resPackage;
-      if (!envelope || !envelope.wrapped_key) {
-        throw new Error('No active recipient key envelope found for this record.');
-      }
-
-      let unwrappedKey;
-      if (envelope.recipient_user_id === 'emergency_triage') {
-        const etaPrivKey = await getEtaPrivateKey();
-        unwrappedKey = await unwrapRecordKey(envelope.wrapped_key, etaPrivKey);
-      } else {
-        const rsaPrivKey = await getDoctorPrivateKey();
-        if (!rsaPrivKey) {
-          throw new Error('RSA private key not found in browser IndexedDB. Please generate or restore keys in RSA Key tab.');
-        }
-        unwrappedKey = await unwrapRecordKey(envelope.wrapped_key, rsaPrivKey);
-      }
-
-      const plaintextBytes = await decryptPackage(pkg, unwrappedKey);
+      const { plaintextBytes } = await decryptAuthorizedRecordPackage(recId, {
+        apiClient,
+        getDoctorPrivateKey: () => getDoctorPrivateKey(user?.id ?? null, user?.public_key_fingerprint ?? null),
+        getEtaPrivateKey,
+        unwrapRecordKey
+      });
 
       const mimeType = record.file_type || 'application/pdf';
       const blob = new Blob([plaintextBytes], { type: mimeType });
@@ -260,17 +311,18 @@ export default function DoctorDashboard() {
       formData.append('force_fallback', 'false');
 
       const summaryResponse = await apiClient.post('/ai/summarize', formData);
+      if (!isCurrentRun()) return;
       setAiSummary(summaryResponse);
 
-      const visitsToAnalyze = (summaryResponse?.visits && summaryResponse.visits.length > 0)
-        ? summaryResponse.visits
-        : [];
+      const visitsToAnalyze =
+        summaryResponse?.visits && summaryResponse.visits.length > 0 ? summaryResponse.visits : [];
 
       if (visitsToAnalyze.length > 0) {
         const anomaliesResponse = await apiClient.post('/ai/anomalies', {
           record_id: recId,
           visits: visitsToAnalyze
         });
+        if (!isCurrentRun()) return;
         setAiAnomalies({ ...anomaliesResponse, visits: visitsToAnalyze });
       } else {
         setAiAnomalies(null);
@@ -278,11 +330,106 @@ export default function DoctorDashboard() {
 
       showToast('AI analysis completed successfully.', 'success');
     } catch (err) {
+      if (!isCurrentRun()) return;
       const msg = err.response?.data?.detail || err.message || 'AI processing failed';
       setAiError(msg);
       showToast(msg, 'error');
     } finally {
-      setAiLoading(false);
+      if (isCurrentRun()) setAiLoading(false);
+    }
+  };
+
+  const handleScanAllRecordsAi = async (recordsOverride = null) => {
+    const targetList = Array.isArray(recordsOverride) && recordsOverride.length > 0
+      ? recordsOverride
+      : activeAuthorizedRecords;
+    if (targetList.length === 0) {
+      showToast('No active authorized documents available to scan.', 'info');
+      return;
+    }
+
+    const runId = ++aiRunIdRef.current;
+    const isCurrentRun = () => runId === aiRunIdRef.current;
+    setAiSelectedRecord(null);
+    setAiSummary(null);
+    setAiAnomalies(null);
+    setAiError(null);
+    setAiBatchResults([]);
+    setAiBatchProgress({ done: 0, total: targetList.length });
+    setActiveTab('ai');
+    setAiLoading(true);
+
+    const collectedResults = [];
+    const collectedVisits = [];
+    let primaryRecordIdForAnomalies = null;
+
+    try {
+      for (let idx = 0; idx < targetList.length; idx++) {
+        if (!isCurrentRun()) return;
+        const rec = targetList[idx];
+        const recId = rec.record_id || rec.id;
+        try {
+          const { plaintextBytes } = await decryptAuthorizedRecordPackage(recId, {
+            apiClient,
+            getDoctorPrivateKey: () => getDoctorPrivateKey(user?.id ?? null, user?.public_key_fingerprint ?? null),
+            getEtaPrivateKey,
+            unwrapRecordKey
+          });
+          const mimeType = rec.file_type || 'application/pdf';
+          const blob = new Blob([plaintextBytes], { type: mimeType });
+          const filename = rec.filename || 'report.pdf';
+          const formData = new FormData();
+          formData.append('record_id', recId);
+          formData.append('file', blob, filename);
+          formData.append('force_fallback', 'false');
+
+          const summaryResponse = await apiClient.post('/ai/summarize', formData);
+          if (!isCurrentRun()) return;
+          if (!primaryRecordIdForAnomalies) {
+            primaryRecordIdForAnomalies = recId;
+          }
+          if (Array.isArray(summaryResponse?.visits)) {
+            summaryResponse.visits.forEach((v) => {
+              if (v && v.date && v.metrics) {
+                collectedVisits.push(v);
+              }
+            });
+          }
+          collectedResults.push({ record: rec, summary: summaryResponse, error: null });
+        } catch (recErr) {
+          const recMsg = recErr.response?.data?.detail || recErr.message || 'AI scan failed for record';
+          collectedResults.push({ record: rec, summary: null, error: recMsg });
+        }
+        if (!isCurrentRun()) return;
+        setAiBatchResults([...collectedResults]);
+        setAiBatchProgress({ done: idx + 1, total: targetList.length });
+      }
+
+      if (primaryRecordIdForAnomalies && collectedVisits.length > 0) {
+        const sortedVisits = [...collectedVisits].sort((a, b) => String(a.date).localeCompare(String(b.date)));
+        const anomaliesResponse = await apiClient.post('/ai/anomalies', {
+          record_id: primaryRecordIdForAnomalies,
+          visits: sortedVisits
+        });
+        if (!isCurrentRun()) return;
+        setAiAnomalies({ ...anomaliesResponse, visits: sortedVisits });
+      } else {
+        setAiAnomalies(null);
+      }
+
+      const okCount = collectedResults.filter((item) => Boolean(item.summary)).length;
+      if (okCount === 0 && collectedResults.length > 0) {
+        const firstErr = collectedResults[0].error || 'Failed to scan patient documents.';
+        setAiError(firstErr);
+        showToast(firstErr, 'error');
+      } else {
+        showToast(`AI scanned ${okCount} of ${targetList.length} authorized document(s).`, 'success');
+      }
+    } finally {
+      if (isCurrentRun()) {
+        setAiLoading(false);
+        setAiBatchProgress(null);
+      }
     }
   };
 
@@ -292,394 +439,273 @@ export default function DoctorDashboard() {
     }
     setDecryptedFileUrl(null);
     setInspectRecord(null);
-    setDecryptError(null);
   };
 
-  const pendingRequestsCount = outgoingRequests.filter(r => r.status === 'pending').length;
+  const activeAuthorizedRecords = authorizedRecords.filter((rec) => {
+    const expMs = parseExpiresAtMs(rec.grant_expires_at);
+    return expMs === null || expMs > nowMs;
+  });
+
+  const pendingRequestsCount = outgoingRequests.filter((r) => r.status === 'pending').length;
+
+  const bentoCards = [
+    {
+      label: 'RSA Key Status',
+      value: hasRegisteredKey ? 'Registered' : 'Not Registered',
+      sublabel: hasRegisteredKey ? (keyFingerprint ? `${keyFingerprint.slice(0, 10)}...` : 'Active') : 'Action required',
+      icon: KeyRound,
+      tone: hasRegisteredKey ? 'success' : 'warning'
+    },
+    {
+      label: 'Authorized Records',
+      value: activeAuthorizedRecords.length,
+      sublabel: 'Active 60-min time-boxed grants',
+      icon: ShieldCheck,
+      tone: 'primary'
+    },
+    {
+      label: 'Pending Requests',
+      value: pendingRequestsCount,
+      sublabel: 'Awaiting patient approval',
+      icon: Clock,
+      tone: 'primary'
+    },
+    {
+      label: 'Emergency Access',
+      value: 'Merkle ZKP',
+      sublabel: 'Full Patient or Single Record',
+      icon: AlertTriangle,
+      tone: 'danger',
+      action: {
+        text: 'Break-Glass',
+        buttonClass: 'btn btn-danger btn-sm',
+        onClick: () => {
+          setBreakGlassRecordId('');
+          setShowBreakGlassModal(true);
+        }
+      }
+    }
+  ];
+
+  const tabs = [
+    { id: 'records', label: `Authorized Records (${activeAuthorizedRecords.length})` },
+    {
+      id: 'requests',
+      label: `Access Requests${pendingRequestsCount > 0 ? ` (${pendingRequestsCount})` : ''}`
+    },
+    { id: 'ai', label: 'AI Insights', icon: Sparkles },
+    { id: 'keys', label: 'RSA Key Management' }
+  ];
 
   return (
-    <div style={{ maxWidth: '1240px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '24px' }}>
-      {toast && (
-        <div
-          style={{
-            position: 'fixed',
-            bottom: '24px',
-            right: '24px',
-            zIndex: 100,
-            padding: '12px 18px',
-            borderRadius: '8px',
-            background: toast.type === 'error' ? 'var(--danger-text, #B91C1C)' : 'var(--primary-dark, #0F172A)',
-            color: '#FFFFFF',
-            fontSize: '0.875rem',
-            fontWeight: 500,
-            boxShadow: 'var(--shadow-lg, 0 16px 32px rgba(15, 23, 42, 0.14))',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '10px'
-          }}
-          role="alert"
-        >
-          {toast.type === 'error' ? <AlertCircle size={18} /> : <Check size={18} />}
-          <span>{toast.message}</span>
-        </div>
-      )}
-
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '16px' }}>
+    <div className="dashboard-stack">
+      <div className="workspace-header">
         <div>
-          <h1 style={{ fontSize: '1.75rem', fontWeight: 700, color: 'var(--text, #0F172A)', margin: 0 }}>
-            Clinician Workspace
-          </h1>
-          <p style={{ margin: '4px 0 0', fontSize: '0.9375rem', color: 'var(--text-muted, #475569)' }}>
+          <h1 className="workspace-heading">Clinician Workspace</h1>
+          <p className="workspace-subheading">
             Welcome, {formatDoctorName(user?.name)}. Review patient records and access advisory clinical insights.
           </p>
         </div>
 
-        <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
-          <span
-            className={hasRegisteredKey ? 'badge badge-success' : 'badge badge-warning'}
-            style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '6px 12px' }}
-          >
-            <KeyRound size={14} />
+        <div className="workspace-actions">
+          <span className={hasRegisteredKey ? 'badge badge-success' : 'badge badge-warning'}>
+            <KeyRound size={14} aria-hidden="true" />
             <span>{hasRegisteredKey ? 'RSA Key Active' : 'Key Unregistered'}</span>
           </span>
           <button
+            type="button"
+            onClick={() => {
+              setBreakGlassRecordId('');
+              setShowBreakGlassModal(true);
+            }}
+            className="btn btn-danger btn-sm"
+          >
+            <Siren size={14} aria-hidden="true" />
+            <span>Emergency Patient Access</span>
+          </button>
+          <button
+            type="button"
             onClick={() => {
               fetchRecords();
               fetchRequests();
             }}
-            className="btn btn-secondary"
-            style={{ display: 'flex', alignItems: 'center', gap: '6px' }}
+            className="btn btn-secondary btn-sm"
           >
-            <RefreshCw size={14} className={loadingRecords || loadingRequests ? 'spin' : ''} />
+            <RefreshCw size={14} className={loadingRecords || loadingRequests ? 'spin' : ''} aria-hidden="true" />
             <span>Sync</span>
           </button>
         </div>
       </div>
 
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
-          gap: '16px'
-        }}
-      >
-        <div className="card" style={{ padding: '18px 20px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <span style={{ fontSize: '0.8125rem', fontWeight: 600, color: 'var(--text-muted, #475569)' }}>
-              RSA Key Status
-            </span>
-            <div
-              style={{
-                width: '32px',
-                height: '32px',
-                borderRadius: '8px',
-                background: hasRegisteredKey ? 'rgba(22, 163, 74, 0.1)' : 'rgba(217, 119, 6, 0.1)',
-                color: hasRegisteredKey ? 'var(--success-text, #15803D)' : 'var(--warning-text, #B45309)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center'
-              }}
-            >
-              <KeyRound size={16} />
-            </div>
-          </div>
-          <div style={{ fontSize: '1.25rem', fontWeight: 700, color: 'var(--text, #0F172A)' }}>
-            {hasRegisteredKey ? 'Registered' : 'Not Registered'}
-          </div>
-          <div style={{ fontSize: '0.75rem', color: 'var(--text-muted, #475569)' }}>
-            {hasRegisteredKey ? (keyFingerprint ? `${keyFingerprint.slice(0, 10)}...` : 'Active') : 'Action required'}
-          </div>
-        </div>
+      <BentoMetrics cards={bentoCards} loading={loadingRecords && activeAuthorizedRecords.length === 0} />
 
-        <div className="card" style={{ padding: '18px 20px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <span style={{ fontSize: '0.8125rem', fontWeight: 600, color: 'var(--text-muted, #475569)' }}>
-              Authorized Records
-            </span>
-            <div
-              style={{
-                width: '32px',
-                height: '32px',
-                borderRadius: '8px',
-                background: 'rgba(37, 99, 235, 0.1)',
-                color: 'var(--primary, #2563EB)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center'
-              }}
-            >
-              <ShieldCheck size={16} />
-            </div>
-          </div>
-          <div style={{ fontSize: '1.75rem', fontWeight: 700, color: 'var(--text, #0F172A)', fontVariantNumeric: 'tabular-nums' }}>
-            {authorizedRecords.length}
-          </div>
-          <div style={{ fontSize: '0.75rem', color: 'var(--text-muted, #475569)' }}>
-            Active patient-granted envelopes
-          </div>
-        </div>
-
-        <div className="card" style={{ padding: '18px 20px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <span style={{ fontSize: '0.8125rem', fontWeight: 600, color: 'var(--text-muted, #475569)' }}>
-              Pending Requests
-            </span>
-            <div
-              style={{
-                width: '32px',
-                height: '32px',
-                borderRadius: '8px',
-                background: 'rgba(37, 99, 235, 0.1)',
-                color: 'var(--primary, #2563EB)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center'
-              }}
-            >
-              <Clock size={16} />
-            </div>
-          </div>
-          <div style={{ fontSize: '1.75rem', fontWeight: 700, color: 'var(--text, #0F172A)', fontVariantNumeric: 'tabular-nums' }}>
-            {pendingRequestsCount}
-          </div>
-          <div style={{ fontSize: '0.75rem', color: 'var(--text-muted, #475569)' }}>
-            Awaiting patient approval
-          </div>
-        </div>
-
-        <div className="card" style={{ padding: '18px 20px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <span style={{ fontSize: '0.8125rem', fontWeight: 600, color: 'var(--text-muted, #475569)' }}>
-              Emergency Access
-            </span>
-            <div
-              style={{
-                width: '32px',
-                height: '32px',
-                borderRadius: '8px',
-                background: 'rgba(220, 38, 38, 0.1)',
-                color: 'var(--danger-text, #B91C1C)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center'
-              }}
-            >
-              <AlertTriangle size={16} />
-            </div>
-          </div>
-          <div style={{ fontSize: '1.25rem', fontWeight: 700, color: 'var(--text, #0F172A)' }}>
-            Merkle ZKP
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
-            <span style={{ fontSize: '0.75rem', color: 'var(--text-muted, #475569)' }}>
-              Phase 9 Emergency Triage
-            </span>
-            <button
-              type="button"
-              onClick={() => { setBreakGlassRecordId(''); setShowBreakGlassModal(true); }}
-              className="btn btn-danger"
-              style={{
-                background: '#DC2626',
-                color: '#FFFFFF',
-                fontSize: '0.75rem',
-                fontWeight: 600,
-                padding: '4px 10px',
-                borderRadius: '6px'
-              }}
-            >
-              Break-Glass
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <div
-        style={{
-          display: 'flex',
-          gap: '8px',
-          borderBottom: '1px solid var(--border, #E2E8F0)',
-          paddingBottom: '2px'
-        }}
-      >
-        <button
-          onClick={() => setActiveTab('records')}
-          style={{
-            padding: '10px 18px',
-            border: 'none',
-            borderBottom: activeTab === 'records' ? '2px solid var(--primary, #2563EB)' : '2px solid transparent',
-            background: 'transparent',
-            color: activeTab === 'records' ? 'var(--primary, #2563EB)' : 'var(--text-muted, #475569)',
-            fontWeight: 600,
-            fontSize: '0.9375rem',
-            cursor: 'pointer'
-          }}
-        >
-          Authorized Records ({authorizedRecords.length})
-        </button>
-        <button
-          onClick={() => setActiveTab('requests')}
-          style={{
-            padding: '10px 18px',
-            border: 'none',
-            borderBottom: activeTab === 'requests' ? '2px solid var(--primary, #2563EB)' : '2px solid transparent',
-            background: 'transparent',
-            color: activeTab === 'requests' ? 'var(--primary, #2563EB)' : 'var(--text-muted, #475569)',
-            fontWeight: 600,
-            fontSize: '0.9375rem',
-            cursor: 'pointer'
-          }}
-        >
-          Access Requests {pendingRequestsCount > 0 && `(${pendingRequestsCount})`}
-        </button>
-        <button
-          onClick={() => setActiveTab('ai')}
-          style={{
-            padding: '10px 18px',
-            border: 'none',
-            borderBottom: activeTab === 'ai' ? '2px solid var(--primary, #2563EB)' : '2px solid transparent',
-            background: 'transparent',
-            color: activeTab === 'ai' ? 'var(--primary, #2563EB)' : 'var(--text-muted, #475569)',
-            fontWeight: 600,
-            fontSize: '0.9375rem',
-            cursor: 'pointer',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '6px'
-          }}
-        >
-          <Sparkles size={16} />
-          <span>AI Insights</span>
-        </button>
-        <button
-          onClick={() => setActiveTab('keys')}
-          style={{
-            padding: '10px 18px',
-            border: 'none',
-            borderBottom: activeTab === 'keys' ? '2px solid var(--primary, #2563EB)' : '2px solid transparent',
-            background: 'transparent',
-            color: activeTab === 'keys' ? 'var(--primary, #2563EB)' : 'var(--text-muted, #475569)',
-            fontWeight: 600,
-            fontSize: '0.9375rem',
-            cursor: 'pointer'
-          }}
-        >
-          RSA Key Management
-        </button>
-      </div>
+      <TabNav tabs={tabs} activeTab={activeTab} onChange={setActiveTab} />
 
       {activeTab === 'records' && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <h2 style={{ fontSize: '1.125rem', fontWeight: 600, color: 'var(--text, #0F172A)', margin: 0 }}>
-              Records With Active Patient Grants
-            </h2>
-            <button
-              onClick={fetchRecords}
-              className="btn btn-secondary"
-              style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.8125rem', padding: '6px 12px' }}
+        <div className="dashboard-stack" style={{ gap: '16px' }}>
+          {emergencyPatientContext && (
+            <AlertBanner
+              variant="danger"
+              title={`Emergency Full-Patient Triage: ${emergencyPatientContext.patient_name || emergencyPatientContext.patient_email}`}
+              action={(
+                <div className="action-row">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const grantedSet = new Set(emergencyPatientContext.record_ids || []);
+                      const targets = grantedSet.size > 0
+                        ? activeAuthorizedRecords.filter((rec) => grantedSet.has(rec.record_id || rec.id))
+                        : activeAuthorizedRecords;
+                      handleScanAllRecordsAi(targets.length > 0 ? targets : activeAuthorizedRecords);
+                    }}
+                    disabled={aiLoading || activeAuthorizedRecords.length === 0}
+                    className="btn btn-primary btn-sm"
+                  >
+                    <Sparkles size={14} aria-hidden="true" />
+                    <span>Scan All Docs (AI)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEmergencyPatientContext(null)}
+                    className="btn btn-ghost btn-sm"
+                    aria-label="Dismiss emergency triage banner"
+                  >
+                    <X size={14} aria-hidden="true" />
+                  </button>
+                </div>
+              )}
             >
-              <RefreshCw size={14} className={loadingRecords ? 'spin' : ''} />
-              <span>Refresh</span>
-            </button>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', marginTop: '6px', fontSize: 'var(--text-xs)' }}>
+                <span><strong>Patient:</strong> {emergencyPatientContext.patient_email}</span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                  <Heart size={12} aria-hidden="true" />
+                  <strong>Blood Group:</strong> {emergencyPatientContext.blood_group || 'Not listed'}
+                </span>
+                <span><strong>Allergies:</strong> {emergencyPatientContext.known_allergies || 'None recorded'}</span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                  <Phone size={12} aria-hidden="true" />
+                  <strong>Emergency Contact:</strong> {emergencyPatientContext.emergency_contact_name || 'N/A'} {emergencyPatientContext.emergency_contact_phone ? `(${emergencyPatientContext.emergency_contact_phone})` : ''}
+                </span>
+                <span>
+                  <strong>Records Unlocked:</strong> {emergencyPatientContext.records_granted ?? emergencyPatientContext.record_ids?.length ?? 0}
+                </span>
+              </div>
+            </AlertBanner>
+          )}
+          <div className="section-header-row" style={{ marginBottom: 0 }}>
+            <h2 className="section-heading">Records With Active Patient Grants</h2>
+            <div className="action-row">
+              {activeAuthorizedRecords.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => handleScanAllRecordsAi()}
+                  disabled={aiLoading}
+                  className="btn btn-primary btn-sm"
+                >
+                  <Sparkles size={14} aria-hidden="true" />
+                  <span>Scan All Docs ({activeAuthorizedRecords.length})</span>
+                </button>
+              )}
+              <button type="button" onClick={fetchRecords} className="btn btn-secondary btn-sm">
+                <RefreshCw size={14} className={loadingRecords ? 'spin' : ''} aria-hidden="true" />
+                <span>Refresh</span>
+              </button>
+            </div>
           </div>
 
           {loadingRecords ? (
-            <div className="card" style={{ padding: '36px', textAlign: 'center', color: 'var(--text-muted, #475569)' }}>
-              Loading authorized records...
+            <div className="card">
+              <SkeletonTable rows={3} />
             </div>
-          ) : authorizedRecords.length === 0 ? (
-            <div className="card" style={{ padding: '48px 24px', textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '12px' }}>
-              <div
-                style={{
-                  width: '48px',
-                  height: '48px',
-                  borderRadius: '50%',
-                  background: 'var(--surface-muted, #F1F5F9)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  color: 'var(--text-muted, #475569)'
-                }}
-              >
-                <FileText size={24} />
-              </div>
-              <h3 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, color: 'var(--text, #0F172A)' }}>
-                No Authorized Records Yet
-              </h3>
-              <p style={{ margin: 0, fontSize: '0.875rem', color: 'var(--text-muted, #475569)', maxWidth: '420px' }}>
-                Ask patients for their Record ID or scan their Share QR code to submit an access request. Once approved, records appear here ready for client-side decryption.
-              </p>
-              <button
-                className="btn btn-primary"
-                onClick={() => setActiveTab('requests')}
-                style={{ marginTop: '8px' }}
-              >
-                Request Access to Record
-              </button>
+          ) : activeAuthorizedRecords.length === 0 ? (
+            <div className="card">
+              <EmptyState
+                icon={FileText}
+                iconTone="neutral"
+                title="No Authorized Records Yet"
+                description="Ask patients for their Record ID or scan their Share QR code to submit an access request. Approved records stay active for up to 60 minutes before auto-disabling."
+                action={
+                  <button type="button" className="btn btn-primary" onClick={() => setActiveTab('requests')}>
+                    Request Access to Record
+                  </button>
+                }
+              />
             </div>
           ) : (
-            <div className="card" style={{ overflow: 'hidden' }}>
+            <div className="card card-flush">
               <div className="table-responsive">
-                <table className="table">
+                <table className="data-table">
                   <thead>
                     <tr>
-                      <th>Record Name</th>
-                      <th>Record ID</th>
-                      <th>File Size</th>
-                      <th>Access Status</th>
-                      <th style={{ textAlign: 'right' }}>Actions</th>
+                      <th scope="col">Record Name</th>
+                      <th scope="col">Record ID</th>
+                      <th scope="col">File Size</th>
+                      <th scope="col">Access Status</th>
+                      <th scope="col" style={{ textAlign: 'right' }}>Actions</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {authorizedRecords.map((rec) => {
+                    {activeAuthorizedRecords.map((rec) => {
                       const recId = rec.record_id || rec.id;
                       const isDecrypting = decryptingRecordId === recId;
+                      const countdown = formatRemainingCountdown(rec.grant_expires_at, nowMs);
                       return (
                         <tr key={recId}>
                           <td>
                             <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                              <FileText size={18} style={{ color: 'var(--primary, #2563EB)' }} />
+                              {(rec.file_type || '').startsWith('image/') ? (
+                                <ImageIcon size={18} color="var(--teal)" aria-hidden="true" />
+                              ) : (
+                                <FileText size={18} color="var(--primary)" aria-hidden="true" />
+                              )}
                               <div>
-                                <div style={{ fontWeight: 600, color: 'var(--text, #0F172A)' }}>
+                                <div style={{ fontWeight: 600, color: 'var(--text)' }}>
                                   {rec.filename || 'Clinical Record'}
                                 </div>
-                                <div style={{ fontSize: '0.75rem', color: 'var(--text-muted, #475569)' }}>
+                                <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
                                   {rec.file_type || 'application/pdf'}
                                 </div>
                               </div>
                             </div>
                           </td>
                           <td>
-                            <code style={{ fontFamily: 'monospace', fontSize: '0.75rem', background: 'var(--surface-muted)', padding: '2px 6px', borderRadius: '4px' }}>
-                              {`${recId.slice(0, 8)}...${recId.slice(-4)}`}
-                            </code>
+                            <code className="mono-code">{`${recId.slice(0, 8)}...${recId.slice(-4)}`}</code>
                           </td>
-                          <td style={{ fontSize: '0.8125rem', fontFamily: 'monospace' }}>
+                          <td className="tabular-nums" style={{ fontSize: '0.8125rem', fontFamily: 'var(--font-mono)' }}>
                             {formatBytes(rec.file_size)}
                           </td>
                           <td>
-                            <span className="badge badge-success" style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                              <ShieldCheck size={12} />
-                              <span>Active Grant</span>
-                            </span>
+                            {rec.access_type === 'emergency' ? (
+                              <span className="badge badge-danger-solid tabular-nums">
+                                <Siren size={12} aria-hidden="true" />
+                                <span>
+                                  Emergency{countdown ? ` · ${countdown} left` : ''}
+                                </span>
+                              </span>
+                            ) : (
+                              <span className="badge badge-success tabular-nums">
+                                <ShieldCheck size={12} aria-hidden="true" />
+                                <span>Active Grant{countdown ? ` · ${countdown} left` : ''}</span>
+                              </span>
+                            )}
                           </td>
                           <td style={{ textAlign: 'right' }}>
-                            <div style={{ display: 'inline-flex', gap: '8px', alignItems: 'center' }}>
+                            <div className="action-row" style={{ justifyContent: 'flex-end' }}>
                               <button
-                                className="btn btn-secondary"
-                                style={{ padding: '6px 12px', fontSize: '0.8125rem', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                                type="button"
+                                className="btn btn-secondary btn-sm"
                                 onClick={() => handleRunAiInsights(rec)}
                               >
-                                <Sparkles size={14} color="var(--primary, #2563EB)" />
+                                <Sparkles size={14} color="var(--primary)" aria-hidden="true" />
                                 <span>AI Insights</span>
                               </button>
                               <button
-                                className="btn btn-primary"
-                                style={{ padding: '6px 12px', fontSize: '0.8125rem', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                                type="button"
+                                className="btn btn-primary btn-sm"
                                 onClick={() => handleDecryptAndOpen(rec)}
                                 disabled={isDecrypting}
                               >
-                                <Lock size={14} />
+                                <Lock size={14} aria-hidden="true" />
                                 <span>{isDecrypting ? 'Unwrapping...' : 'Decrypt & Open'}</span>
                               </button>
                             </div>
@@ -696,172 +722,311 @@ export default function DoctorDashboard() {
       )}
 
       {activeTab === 'ai' && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-          <div
-            style={{
-              padding: '14px 18px',
-              borderRadius: '8px',
-              background: 'rgba(217, 119, 6, 0.08)',
-              border: '1px solid rgba(217, 119, 6, 0.3)',
-              color: 'var(--warning-text, #B45309)',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '12px',
-              boxShadow: 'var(--shadow-sm)'
-            }}
-            role="alert"
+        <div className="dashboard-stack" style={{ gap: '20px' }}>
+          <AlertBanner
+            variant="warning"
+            icon={Sparkles}
+            title="AI-generated summary — for reference only, not a diagnosis."
           >
-            <Sparkles size={22} style={{ flexShrink: 0 }} />
-            <div>
-              <div style={{ fontWeight: 700, fontSize: '0.9375rem' }}>
-                AI-generated summary — for reference only, not a diagnosis.
-              </div>
-              <div style={{ fontSize: '0.8125rem', marginTop: '2px', opacity: 0.9 }}>
-                Ephemeral in-memory extraction & advisory longitudinal analysis (INV-01, INV-09, Exception E2). Zero persistence of medical text.
-              </div>
-            </div>
-          </div>
+            Ephemeral in-memory extraction &amp; advisory longitudinal analysis (INV-01, INV-09, Exception E2). Zero persistence of medical text.
+          </AlertBanner>
 
-          <div className="card" style={{ padding: '18px 20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '14px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-              <div
-                style={{
-                  width: '40px',
-                  height: '40px',
-                  borderRadius: '10px',
-                  background: 'rgba(37, 99, 235, 0.1)',
-                  color: 'var(--primary, #2563EB)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center'
-                }}
-              >
-                <Activity size={22} />
+          <div className="card card-compact">
+            <div className="workspace-header">
+              <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                <div className="icon-badge icon-badge-primary" aria-hidden="true">
+                  <Activity size={20} />
+                </div>
+                <div>
+                  <h3 style={{ margin: 0, fontSize: '1.0625rem', fontWeight: 600, color: 'var(--text)' }}>
+                    {aiSelectedRecord
+                      ? (aiSelectedRecord.filename || 'Authorized Record')
+                      : aiBatchResults.length > 0
+                        ? `Full-Record AI Scan (${aiBatchResults.length} Documents)`
+                        : 'Select Record or Scan Full Patient Record'}
+                  </h3>
+                  <p style={{ margin: 0, fontSize: '0.8125rem', color: 'var(--text-muted)' }}>
+                    {aiSelectedRecord
+                      ? `ID: ${aiSelectedRecord.record_id || aiSelectedRecord.id}`
+                      : aiBatchResults.length > 0
+                        ? 'Consolidated ephemeral extraction across all unlocked patient documents'
+                        : 'Choose an active granted record or scan all authorized records together'}
+                  </p>
+                </div>
               </div>
-              <div>
-                <h3 style={{ margin: 0, fontSize: '1.0625rem', fontWeight: 600, color: 'var(--text, #0F172A)' }}>
-                  {aiSelectedRecord ? (aiSelectedRecord.filename || 'Authorized Record') : 'Select Record for AI Analysis'}
-                </h3>
-                <p style={{ margin: 0, fontSize: '0.8125rem', color: 'var(--text-muted, #475569)' }}>
-                  {aiSelectedRecord ? `ID: ${aiSelectedRecord.record_id || aiSelectedRecord.id}` : 'Choose an active granted record to analyze'}
-                </p>
-              </div>
-            </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-              {authorizedRecords.length > 0 && (
-                <select
-                  className="form-input"
-                  style={{ width: 'auto', padding: '6px 12px', fontSize: '0.8125rem' }}
-                  value={aiSelectedRecord ? (aiSelectedRecord.record_id || aiSelectedRecord.id) : ''}
-                  onChange={(e) => {
-                    const found = authorizedRecords.find(r => (r.record_id || r.id) === e.target.value);
-                    if (found) handleRunAiInsights(found);
-                  }}
-                >
-                  <option value="" disabled>Choose record...</option>
-                  {authorizedRecords.map(r => (
-                    <option key={r.record_id || r.id} value={r.record_id || r.id}>
-                      {r.filename} ({formatBytes(r.file_size)})
+              <div className="action-row">
+                {activeAuthorizedRecords.length > 0 && (
+                  <select
+                    aria-label="Choose authorized record for AI analysis"
+                    className="form-input"
+                    style={{ width: 'auto', padding: '6px 12px', fontSize: '0.8125rem' }}
+                    value={aiSelectedRecord ? (aiSelectedRecord.record_id || aiSelectedRecord.id) : ''}
+                    onChange={(e) => {
+                      const found = activeAuthorizedRecords.find((r) => (r.record_id || r.id) === e.target.value);
+                      if (found) handleRunAiInsights(found);
+                    }}
+                  >
+                    <option value="" disabled>
+                      Choose single record...
                     </option>
-                  ))}
-                </select>
-              )}
+                    {activeAuthorizedRecords.map((r) => (
+                      <option key={r.record_id || r.id} value={r.record_id || r.id}>
+                        {r.filename} ({formatBytes(r.file_size)})
+                      </option>
+                    ))}
+                  </select>
+                )}
 
-              {aiSelectedRecord && (
-                <button
-                  className="btn btn-secondary"
-                  style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.8125rem', padding: '6px 12px' }}
-                  onClick={() => handleRunAiInsights(aiSelectedRecord)}
-                  disabled={aiLoading}
-                >
-                  <RefreshCw size={14} className={aiLoading ? 'spin' : ''} />
-                  <span>{aiLoading ? 'Analyzing...' : 'Re-Run AI'}</span>
-                </button>
-              )}
+                {activeAuthorizedRecords.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => handleScanAllRecordsAi()}
+                    disabled={aiLoading}
+                  >
+                    <Sparkles size={14} aria-hidden="true" />
+                    <span>Scan All Docs ({activeAuthorizedRecords.length})</span>
+                  </button>
+                )}
+
+                {aiSelectedRecord && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => handleRunAiInsights(aiSelectedRecord)}
+                    disabled={aiLoading}
+                  >
+                    <RefreshCw size={14} className={aiLoading ? 'spin' : ''} aria-hidden="true" />
+                    <span>{aiLoading ? 'Analyzing...' : 'Re-Run AI'}</span>
+                  </button>
+                )}
+              </div>
             </div>
           </div>
 
           {aiLoading ? (
-            <div className="card" style={{ padding: '60px 24px', textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '14px' }}>
-              <div className="spin" style={{ color: 'var(--primary, #2563EB)' }}>
-                <RefreshCw size={36} />
+            <div className="card" style={{ padding: '56px 24px', textAlign: 'center' }} aria-live="polite">
+              <div className="spin" style={{ color: 'var(--primary)', display: 'inline-flex', marginBottom: '14px' }}>
+                <RefreshCw size={34} aria-hidden="true" />
               </div>
-              <h3 style={{ margin: 0, fontSize: '1.125rem', fontWeight: 600, color: 'var(--text, #0F172A)' }}>
-                Processing Ephemeral Clinical Analysis
+              <h3 style={{ margin: '0 0 8px 0', fontSize: '1.125rem', fontWeight: 600, color: 'var(--text)' }}>
+                {aiBatchProgress
+                  ? `Scanning Full Patient Record (${aiBatchProgress.done} / ${aiBatchProgress.total})`
+                  : 'Processing Ephemeral Clinical Analysis'}
               </h3>
-              <p style={{ margin: 0, fontSize: '0.875rem', color: 'var(--text-muted, #475569)', maxWidth: '440px' }}>
-                Unwrapping record key in browser memory, streaming in-memory PDF extraction, running clinical summarization, and calculating longitudinal anomaly z-scores.
+              <p style={{ margin: '0 auto', fontSize: '0.875rem', color: 'var(--text-muted)', maxWidth: '460px' }}>
+                Unwrapping record key in browser memory, streaming in-memory PDF/image extraction, running clinical summarization, and calculating longitudinal anomaly z-scores.
               </p>
             </div>
-          ) : !aiSelectedRecord ? (
-            <div className="card" style={{ padding: '48px 24px', textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '12px' }}>
-              <Sparkles size={36} color="var(--primary, #2563EB)" />
-              <h3 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, color: 'var(--text, #0F172A)' }}>
-                No Record Selected for AI Insights
-              </h3>
-              <p style={{ margin: 0, fontSize: '0.875rem', color: 'var(--text-muted, #475569)', maxWidth: '420px' }}>
-                Select an authorized record from the dropdown above or click "AI Insights" next to any record in the Authorized Records tab.
-              </p>
-              <button
-                className="btn btn-primary"
-                onClick={() => setActiveTab('records')}
-                style={{ marginTop: '8px' }}
-              >
-                View Authorized Records
-              </button>
+          ) : !aiSelectedRecord && aiBatchResults.length === 0 ? (
+            <div className="card">
+              <EmptyState
+                icon={Sparkles}
+                iconTone="primary"
+                title="No Record Selected for AI Insights"
+                description="Select an authorized record from the dropdown above, click 'Scan All Docs' to analyze the full record set, or click 'AI Insights' next to any record."
+                action={
+                  <div className="action-row" style={{ justifyContent: 'center' }}>
+                    {activeAuthorizedRecords.length > 0 && (
+                      <button type="button" className="btn btn-primary" onClick={() => handleScanAllRecordsAi()}>
+                        <Sparkles size={16} aria-hidden="true" />
+                        <span>Scan All Docs ({activeAuthorizedRecords.length})</span>
+                      </button>
+                    )}
+                    <button type="button" className="btn btn-secondary" onClick={() => setActiveTab('records')}>
+                      View Authorized Records
+                    </button>
+                  </div>
+                }
+              />
             </div>
-          ) : aiError ? (
-            <div className="card" style={{ padding: '36px', textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '12px' }}>
-              <AlertCircle size={32} color="var(--danger-text, #B91C1C)" />
-              <h3 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, color: 'var(--danger-text, #B91C1C)' }}>
-                AI Processing Error
-              </h3>
-              <p style={{ margin: 0, fontSize: '0.875rem', color: 'var(--text-muted, #475569)' }}>
-                {aiError}
-              </p>
-              <button
-                className="btn btn-secondary"
-                onClick={() => handleRunAiInsights(aiSelectedRecord)}
-              >
-                Try Again
-              </button>
+          ) : aiError && aiBatchResults.length === 0 ? (
+            <AlertBanner
+              variant="danger"
+              title="AI Processing Error"
+              action={
+                <div className="action-row">
+                  {String(aiError).includes('Emergency Triage Authority') && (
+                    <button type="button" className="btn btn-primary btn-sm" onClick={() => setActiveTab('keys')}>
+                      Import ETA Key
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => (aiSelectedRecord ? handleRunAiInsights(aiSelectedRecord) : handleScanAllRecordsAi())}
+                  >
+                    Try Again
+                  </button>
+                </div>
+              }
+            >
+              {aiError}
+            </AlertBanner>
+          ) : !aiSelectedRecord && aiBatchResults.length > 0 ? (
+            <div className="dashboard-stack" style={{ gap: '20px' }}>
+              <VitalsTrendChart analysisData={aiAnomalies || { metrics: {}, anomalies: [] }} />
+
+              {aiAnomalies?.anomalies && aiAnomalies.anomalies.length > 0 && (
+                <div
+                  className="card dashboard-stack"
+                  style={{
+                    gap: '12px',
+                    borderLeft: '4px solid var(--danger)',
+                    marginBottom: 0
+                  }}
+                >
+                  <div className="card-title" style={{ color: 'var(--danger-text)', fontSize: '0.9375rem' }}>
+                    <AlertTriangle size={18} aria-hidden="true" />
+                    <span>Detected Physiological Outliers Across Patient Record (|z| ≥ 2.0 or Critical Trend)</span>
+                  </div>
+
+                  <div className="dashboard-stack" style={{ gap: '8px' }}>
+                    {aiAnomalies.anomalies.map((anom, idx) => (
+                      <div
+                        key={idx}
+                        className="workspace-header"
+                        style={{
+                          padding: '10px 14px',
+                          borderRadius: 'var(--radius-sm)',
+                          background: 'var(--danger-light)',
+                          border: '1px solid rgba(220, 38, 38, 0.2)',
+                          gap: '8px'
+                        }}
+                      >
+                        <div>
+                          <span style={{ fontWeight: 600, color: 'var(--danger-text)', textTransform: 'capitalize' }}>
+                            {anom.metric.replace('_', ' ')}
+                          </span>
+                          <span style={{ color: 'var(--text-muted)', fontSize: '0.8125rem', marginLeft: '8px' }}>
+                            {anom.message}
+                          </span>
+                        </div>
+                        <div className="action-row">
+                          <span className="badge badge-danger">z = {anom.z_score}</span>
+                          <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>{anom.date}</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {aiBatchResults.map((item) => {
+                const rec = item.record;
+                const recId = rec.record_id || rec.id;
+                const countdown = formatRemainingCountdown(rec.grant_expires_at, nowMs);
+                return (
+                  <div key={recId} className="card dashboard-stack" style={{ gap: '14px', marginBottom: 0 }}>
+                    <div className="workspace-header">
+                      <div className="card-title">
+                        {(rec.file_type || '').startsWith('image/') ? (
+                          <ImageIcon size={20} color="var(--teal)" aria-hidden="true" />
+                        ) : (
+                          <FileText size={20} color="var(--primary)" aria-hidden="true" />
+                        )}
+                        <div>
+                          <h3 style={{ margin: 0, fontSize: '1.0625rem', fontWeight: 700, color: 'var(--text)' }}>
+                            {rec.filename || 'Authorized Record'}
+                          </h3>
+                          <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                            {rec.file_type || 'application/pdf'} · {formatBytes(rec.file_size)}
+                            {countdown ? ` · ${countdown} left` : ''}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="action-row">
+                        {item.summary && (
+                          <span className="badge badge-primary">
+                            Engine: {item.summary.engine === 'biogpt' ? 'BioGPT Neural Model' : 'Deterministic Extractive Fallback'}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => handleDecryptAndOpen(rec)}
+                        >
+                          <Lock size={14} aria-hidden="true" />
+                          <span>Decrypt &amp; Open</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {item.error ? (
+                      <AlertBanner
+                        variant="danger"
+                        action={
+                          String(item.error).includes('Emergency Triage Authority') ? (
+                            <button type="button" className="btn btn-secondary btn-sm" onClick={() => setActiveTab('keys')}>
+                              Import ETA Key
+                            </button>
+                          ) : null
+                        }
+                      >
+                        {item.error}
+                      </AlertBanner>
+                    ) : (
+                      <>
+                        <div className="detail-tile">
+                          <ul
+                            style={{
+                              margin: 0,
+                              paddingLeft: '20px',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: '8px',
+                              fontSize: '0.9375rem',
+                              color: 'var(--text)',
+                              lineHeight: 1.55
+                            }}
+                          >
+                            {item.summary?.summary?.map((bullet, idx) => (
+                              <li key={idx} style={{ fontWeight: 500 }}>
+                                {bullet}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                        <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', fontStyle: 'italic' }}>
+                          {item.summary?.disclaimer}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-              <div className="card" style={{ padding: '24px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <FileText size={20} color="var(--primary, #2563EB)" />
-                    <h3 style={{ margin: 0, fontSize: '1.125rem', fontWeight: 700, color: 'var(--text, #0F172A)' }}>
+            <div className="dashboard-stack" style={{ gap: '20px' }}>
+              <div className="card dashboard-stack" style={{ gap: '16px', marginBottom: 0 }}>
+                <div className="workspace-header">
+                  <div className="card-title">
+                    <FileText size={20} color="var(--primary)" aria-hidden="true" />
+                    <h3 style={{ margin: 0, fontSize: '1.125rem', fontWeight: 700, color: 'var(--text)' }}>
                       Structured Clinical Summary
                     </h3>
                   </div>
 
-                  <span
-                    className="badge"
-                    style={{
-                      background: 'rgba(37, 99, 235, 0.08)',
-                      color: 'var(--primary, #2563EB)',
-                      border: '1px solid rgba(37, 99, 235, 0.25)',
-                      padding: '4px 10px',
-                      fontSize: '0.75rem',
-                      fontWeight: 600
-                    }}
-                  >
+                  <span className="badge badge-primary">
                     Engine: {aiSummary?.engine === 'biogpt' ? 'BioGPT Neural Model' : 'Deterministic Extractive Fallback'}
                   </span>
                 </div>
 
-                <div
-                  style={{
-                    background: 'var(--canvas, #F8FAFC)',
-                    border: '1px solid var(--border, #E2E8F0)',
-                    borderRadius: '8px',
-                    padding: '16px 20px'
-                  }}
-                >
-                  <ul style={{ margin: 0, paddingLeft: '20px', display: 'flex', flexDirection: 'column', gap: '10px', fontSize: '0.9375rem', color: 'var(--text, #0F172A)', lineHeight: 1.55 }}>
+                <div className="detail-tile">
+                  <ul
+                    style={{
+                      margin: 0,
+                      paddingLeft: '20px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '10px',
+                      fontSize: '0.9375rem',
+                      color: 'var(--text)',
+                      lineHeight: 1.55
+                    }}
+                  >
                     {aiSummary?.summary?.map((bullet, idx) => (
                       <li key={idx} style={{ fontWeight: 500 }}>
                         {bullet}
@@ -870,59 +1035,51 @@ export default function DoctorDashboard() {
                   </ul>
                 </div>
 
-                <div style={{ fontSize: '0.75rem', color: 'var(--text-muted, #475569)', fontStyle: 'italic' }}>
+                <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', fontStyle: 'italic' }}>
                   {aiSummary?.disclaimer}
                 </div>
               </div>
 
-              {aiAnomalies && (
-                <VitalsTrendChart analysisData={aiAnomalies} visits={aiAnomalies?.visits || []} />
-              )}
+              <VitalsTrendChart analysisData={aiAnomalies || { metrics: {}, anomalies: [] }} />
 
               {aiAnomalies?.anomalies && aiAnomalies.anomalies.length > 0 && (
                 <div
-                  className="card"
+                  className="card dashboard-stack"
                   style={{
-                    padding: '20px',
-                    borderLeft: '4px solid var(--danger, #DC2626)',
-                    background: '#FFFFFF',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '12px'
+                    gap: '12px',
+                    borderLeft: '4px solid var(--danger)',
+                    marginBottom: 0
                   }}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: 'var(--danger-text, #B91C1C)', fontWeight: 700, fontSize: '0.9375rem' }}>
-                    <AlertTriangle size={18} />
+                  <div className="card-title" style={{ color: 'var(--danger-text)', fontSize: '0.9375rem' }}>
+                    <AlertTriangle size={18} aria-hidden="true" />
                     <span>Detected Physiological Outliers (|z| ≥ 2.0 or Critical Trend)</span>
                   </div>
 
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                  <div className="dashboard-stack" style={{ gap: '8px' }}>
                     {aiAnomalies.anomalies.map((anom, idx) => (
                       <div
                         key={idx}
+                        className="workspace-header"
                         style={{
                           padding: '10px 14px',
-                          borderRadius: '6px',
-                          background: 'rgba(220, 38, 38, 0.05)',
+                          borderRadius: 'var(--radius-sm)',
+                          background: 'var(--danger-light)',
                           border: '1px solid rgba(220, 38, 38, 0.2)',
-                          display: 'flex',
-                          justifyContent: 'space-between',
-                          alignItems: 'center',
-                          flexWrap: 'wrap',
                           gap: '8px'
                         }}
                       >
                         <div>
-                          <span style={{ fontWeight: 600, color: 'var(--danger-text, #B91C1C)', textTransform: 'capitalize' }}>
+                          <span style={{ fontWeight: 600, color: 'var(--danger-text)', textTransform: 'capitalize' }}>
                             {anom.metric.replace('_', ' ')}
                           </span>
-                          <span style={{ color: 'var(--text-muted, #475569)', fontSize: '0.8125rem', marginLeft: '8px' }}>
+                          <span style={{ color: 'var(--text-muted)', fontSize: '0.8125rem', marginLeft: '8px' }}>
                             {anom.message}
                           </span>
                         </div>
-                        <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                        <div className="action-row">
                           <span className="badge badge-danger">z = {anom.z_score}</span>
-                          <span style={{ fontSize: '0.75rem', color: 'var(--text-muted, #475569)' }}>{anom.date}</span>
+                          <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>{anom.date}</span>
                         </div>
                       </div>
                     ))}
@@ -935,19 +1092,19 @@ export default function DoctorDashboard() {
       )}
 
       {activeTab === 'requests' && (
-        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(300px, 380px) 1fr', gap: '24px' }}>
-          <div className="card" style={{ padding: '24px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
+        <div className="dashboard-split-grid">
+          <div className="card dashboard-stack" style={{ gap: '16px', marginBottom: 0, alignSelf: 'start' }}>
             <div>
-              <h3 style={{ margin: '0 0 4px 0', fontSize: '1.0625rem', fontWeight: 600, color: 'var(--text, #0F172A)' }}>
+              <h3 style={{ margin: '0 0 4px 0', fontSize: '1.0625rem', fontWeight: 600, color: 'var(--text)' }}>
                 Request Record Access
               </h3>
-              <p style={{ margin: 0, fontSize: '0.8125rem', color: 'var(--text-muted, #475569)' }}>
+              <p style={{ margin: 0, fontSize: '0.8125rem', color: 'var(--text-muted)' }}>
                 Enter the Record ID shared by the patient to request a time-limited key envelope.
               </p>
             </div>
 
-            <form onSubmit={handleSendAccessRequest} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-              <div className="form-group">
+            <form onSubmit={handleSendAccessRequest} className="dashboard-stack" style={{ gap: '14px' }}>
+              <div className="form-group" style={{ marginBottom: 0 }}>
                 <label className="form-label" htmlFor="request-rec-id">
                   Record ID (UUID v4)
                 </label>
@@ -961,7 +1118,7 @@ export default function DoctorDashboard() {
                 />
               </div>
 
-              <div className="form-group">
+              <div className="form-group" style={{ marginBottom: 0 }}>
                 <label className="form-label" htmlFor="request-reason">
                   Clinical Consultation Reason
                 </label>
@@ -978,81 +1135,73 @@ export default function DoctorDashboard() {
 
               <button
                 type="submit"
-                className="btn btn-primary"
+                className="btn btn-primary btn-block"
                 disabled={submittingRequest || !requestRecordId.trim()}
-                style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}
               >
-                <Send size={16} />
+                <Send size={16} aria-hidden="true" />
                 <span>{submittingRequest ? 'Submitting...' : 'Send Access Request'}</span>
               </button>
             </form>
           </div>
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <h3 style={{ margin: 0, fontSize: '1.0625rem', fontWeight: 600, color: 'var(--text, #0F172A)' }}>
+          <div className="dashboard-stack" style={{ gap: '16px' }}>
+            <div className="section-header-row" style={{ marginBottom: 0 }}>
+              <h3 className="section-heading" style={{ fontSize: '1.0625rem' }}>
                 Outgoing Access Requests
               </h3>
-              <button
-                onClick={fetchRequests}
-                className="btn btn-secondary"
-                style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.8125rem', padding: '6px 12px' }}
-              >
-                <RefreshCw size={14} className={loadingRequests ? 'spin' : ''} />
+              <button type="button" onClick={fetchRequests} className="btn btn-secondary btn-sm">
+                <RefreshCw size={14} className={loadingRequests ? 'spin' : ''} aria-hidden="true" />
                 <span>Refresh</span>
               </button>
             </div>
 
             {loadingRequests ? (
-              <div className="card" style={{ padding: '36px', textAlign: 'center', color: 'var(--text-muted, #475569)' }}>
-                Loading request history...
+              <div className="card">
+                <SkeletonTable rows={3} />
               </div>
             ) : outgoingRequests.length === 0 ? (
-              <div className="card" style={{ padding: '36px', textAlign: 'center', color: 'var(--text-muted, #475569)' }}>
-                No outgoing access requests submitted yet.
+              <div className="card">
+                <EmptyState
+                  icon={Clock}
+                  iconTone="neutral"
+                  title="No outgoing access requests submitted yet"
+                  description="Submit a patient's Record ID on the left to initiate an encrypted access request."
+                />
               </div>
             ) : (
-              <div className="card" style={{ overflow: 'hidden' }}>
+              <div className="card card-flush">
                 <div className="table-responsive">
-                  <table className="table">
+                  <table className="data-table">
                     <thead>
                       <tr>
-                        <th>Record</th>
-                        <th>Reason</th>
-                        <th>Requested At</th>
-                        <th>Status</th>
+                        <th scope="col">Record</th>
+                        <th scope="col">Reason</th>
+                        <th scope="col">Requested At</th>
+                        <th scope="col">Status</th>
                       </tr>
                     </thead>
                     <tbody>
                       {outgoingRequests.map((req) => (
                         <tr key={req.request_id || req.record_id}>
                           <td>
-                            <div style={{ fontWeight: 600, color: 'var(--text, #0F172A)' }}>
+                            <div style={{ fontWeight: 600, color: 'var(--text)' }}>
                               {req.record_filename || 'Record'}
                             </div>
-                            <code style={{ fontSize: '0.6875rem', fontFamily: 'monospace', color: 'var(--text-muted, #475569)' }}>
+                            <code style={{ fontSize: '0.7rem', fontFamily: 'var(--font-mono)', color: 'var(--text-muted)' }}>
                               {req.record_id.slice(0, 8)}...
                             </code>
                           </td>
-                          <td style={{ fontSize: '0.8125rem', color: 'var(--text, #0F172A)', maxWidth: '240px' }}>
+                          <td style={{ fontSize: '0.8125rem', color: 'var(--text)', maxWidth: '240px' }}>
                             {req.reason || 'Clinical Consultation'}
                           </td>
-                          <td style={{ fontSize: '0.75rem', color: 'var(--text-muted, #475569)' }}>
+                          <td style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
                             {req.requested_at ? new Date(req.requested_at).toLocaleString() : 'Recent'}
                           </td>
                           <td>
-                            {req.status === 'approved' && (
-                              <span className="badge badge-success">Approved</span>
-                            )}
-                            {req.status === 'pending' && (
-                              <span className="badge badge-warning">Pending</span>
-                            )}
-                            {req.status === 'revoked' && (
-                              <span className="badge badge-danger">Revoked</span>
-                            )}
-                            {req.status === 'rejected' && (
-                              <span className="badge badge-danger">Rejected</span>
-                            )}
+                            {req.status === 'approved' && <span className="badge badge-success">Approved</span>}
+                            {req.status === 'pending' && <span className="badge badge-warning">Pending</span>}
+                            {req.status === 'revoked' && <span className="badge badge-danger">Revoked</span>}
+                            {req.status === 'rejected' && <span className="badge badge-danger">Rejected</span>}
                           </td>
                         </tr>
                       ))}
@@ -1066,63 +1215,41 @@ export default function DoctorDashboard() {
       )}
 
       {activeTab === 'keys' && (
-        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(320px, 460px) 1fr', gap: '24px' }}>
-          <div className="card" style={{ padding: '24px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-              <div
-                style={{
-                  width: '40px',
-                  height: '40px',
-                  borderRadius: '10px',
-                  background: 'rgba(13, 148, 136, 0.1)',
-                  color: 'var(--teal-text, #0F766E)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center'
-                }}
-              >
-                <KeyRound size={22} />
+        <div className="dashboard-split-grid wide-left">
+          <div className="card dashboard-stack" style={{ gap: '16px', marginBottom: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+              <div className="icon-badge icon-badge-teal" aria-hidden="true">
+                <KeyRound size={20} />
               </div>
               <div>
-                <h3 style={{ margin: 0, fontSize: '1.0625rem', fontWeight: 600, color: 'var(--text, #0F172A)' }}>
+                <h3 style={{ margin: 0, fontSize: '1.0625rem', fontWeight: 600, color: 'var(--text)' }}>
                   Doctor RSA-OAEP Keypair
                 </h3>
-                <p style={{ margin: 0, fontSize: '0.8125rem', color: 'var(--text-muted, #475569)' }}>
+                <p style={{ margin: 0, fontSize: '0.8125rem', color: 'var(--text-muted)' }}>
                   Recipient encryption keys
                 </p>
               </div>
             </div>
 
-            <div
-              style={{
-                padding: '14px',
-                borderRadius: '8px',
-                background: 'var(--canvas, #F8FAFC)',
-                border: '1px solid var(--border, #E2E8F0)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '8px',
-                fontSize: '0.8125rem'
-              }}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span style={{ color: 'var(--text-muted, #475569)' }}>Algorithm:</span>
+            <div className="detail-tile" style={{ gap: '8px' }}>
+              <div className="detail-tile-row">
+                <span style={{ color: 'var(--text-muted)' }}>Algorithm:</span>
                 <span style={{ fontWeight: 600 }}>RSA-OAEP-2048 / SHA-256</span>
               </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span style={{ color: 'var(--text-muted, #475569)' }}>Private Key Storage:</span>
-                <span style={{ fontWeight: 600, color: 'var(--teal-text, #0F766E)' }}>IndexedDB (Non-extractable)</span>
+              <div className="detail-tile-row">
+                <span style={{ color: 'var(--text-muted)' }}>Private Key Storage:</span>
+                <span style={{ fontWeight: 600, color: 'var(--teal-text)' }}>IndexedDB (Non-extractable)</span>
               </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span style={{ color: 'var(--text-muted, #475569)' }}>Status:</span>
-                <span style={{ fontWeight: 600, color: hasRegisteredKey ? 'var(--success-text, #15803D)' : 'var(--warning-text, #B45309)' }}>
+              <div className="detail-tile-row">
+                <span style={{ color: 'var(--text-muted)' }}>Status:</span>
+                <span style={{ fontWeight: 600, color: hasRegisteredKey ? 'var(--success-text)' : 'var(--warning-text)' }}>
                   {hasRegisteredKey ? 'Active & Registered' : 'Not Registered'}
                 </span>
               </div>
               {keyFingerprint && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '4px' }}>
-                  <span style={{ color: 'var(--text-muted, #475569)' }}>SPKI SHA-256 Fingerprint:</span>
-                  <code style={{ fontFamily: 'monospace', fontSize: '0.75rem', background: '#FFFFFF', padding: '6px', borderRadius: '4px', border: '1px solid var(--border)', wordBreak: 'break-all' }}>
+                  <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>SPKI SHA-256 Fingerprint:</span>
+                  <code className="mono-code" style={{ background: 'var(--surface)', padding: '6px 8px', overflowWrap: 'anywhere' }}>
                     {keyFingerprint}
                   </code>
                 </div>
@@ -1131,37 +1258,68 @@ export default function DoctorDashboard() {
 
             {hasRegisteredKey ? (
               <button
-                className="btn btn-secondary"
+                type="button"
+                className="btn btn-secondary btn-block"
                 onClick={() => setShowReplaceModal(true)}
                 disabled={generatingKey}
-                style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}
               >
-                <KeyRound size={16} />
-                <span>Generate & Replace Keypair</span>
+                <KeyRound size={16} aria-hidden="true" />
+                <span>Generate &amp; Replace Keypair</span>
               </button>
             ) : (
               <button
-                className="btn btn-primary"
+                type="button"
+                className="btn btn-primary btn-block"
                 onClick={handleGenerateAndRegisterKey}
                 disabled={generatingKey}
-                style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}
               >
-                <KeyRound size={16} />
+                <KeyRound size={16} aria-hidden="true" />
                 <span>{generatingKey ? 'Generating 2048-bit Key...' : 'Generate & Register RSA Key'}</span>
               </button>
             )}
+
+            <div className="detail-tile" style={{ gap: '8px', marginTop: '4px' }}>
+              <div style={{ fontSize: '0.8125rem', fontWeight: 600, color: 'var(--text)' }}>
+                Emergency Triage (ETA) Key
+              </div>
+              <p style={{ margin: 0, fontSize: '0.75rem', color: 'var(--text-muted)', lineHeight: 1.45 }}>
+                Optional PKCS#8 private key (.pem) for break-glass emergency decryption when no bundled demo key is present.
+              </p>
+              <label className="btn btn-secondary btn-block" style={{ cursor: 'pointer', marginBottom: 0 }}>
+                <KeyRound size={16} aria-hidden="true" />
+                <span>Import ETA Private Key (.pem)</span>
+                <input
+                  type="file"
+                  accept=".pem,text/plain"
+                  onChange={handleImportEtaKey}
+                  style={{ display: 'none' }}
+                />
+              </label>
+            </div>
           </div>
 
-          <div className="card" style={{ padding: '24px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
-            <h3 style={{ margin: 0, fontSize: '1.0625rem', fontWeight: 600, color: 'var(--text, #0F172A)' }}>
-              Security Architecture & Custody Invariants
+          <div className="card dashboard-stack" style={{ gap: '14px', marginBottom: 0 }}>
+            <h3 style={{ margin: 0, fontSize: '1.0625rem', fontWeight: 600, color: 'var(--text)' }}>
+              Security Architecture &amp; Custody Invariants
             </h3>
-            <ul style={{ margin: 0, paddingLeft: '20px', fontSize: '0.875rem', color: 'var(--text-muted, #475569)', lineHeight: 1.6, display: 'flex', flexDirection: 'column', gap: '8px' }}>
+            <ul
+              style={{
+                margin: 0,
+                paddingLeft: '20px',
+                fontSize: '0.875rem',
+                color: 'var(--text-muted)',
+                lineHeight: 1.6,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '8px'
+              }}
+            >
               <li>
-                <strong>Non-Extractable Private Key (<code>INV-03</code>):</strong> Your RSA private key is generated with <code>extractable: false</code> inside Web Crypto and stored in IndexedDB. It cannot be exported or transmitted to the server.
+                <strong>Non-Extractable Private Key (<code className="mono-code">INV-03</code>):</strong> Your RSA private key is generated with{' '}
+                <code className="mono-code">extractable: false</code> inside Web Crypto and stored in IndexedDB. It cannot be exported or transmitted to the server.
               </li>
               <li>
-                <strong>Client-Side Unwrapping:</strong> When opening an authorized record, your browser downloads the encrypted package and envelope, then unwraps the record's AES key directly in browser memory.
+                <strong>Client-Side Unwrapping:</strong> When opening an authorized record, your browser downloads the encrypted package and envelope, then unwraps the record&apos;s AES key directly in browser memory.
               </li>
               <li>
                 <strong>Forward-Only Revocation:</strong> When a patient revokes access or a grant expires, the server blocks further retrieval of the package and envelope.
@@ -1171,129 +1329,127 @@ export default function DoctorDashboard() {
         </div>
       )}
 
-      {showReplaceModal && (
-        <div className="modal-backdrop" onClick={() => setShowReplaceModal(false)} role="dialog" aria-modal="true">
-          <div className="modal-card" style={{ maxWidth: '480px' }} onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                <div
-                  style={{
-                    width: '36px',
-                    height: '36px',
-                    borderRadius: '8px',
-                    background: 'rgba(217, 119, 6, 0.1)',
-                    color: 'var(--warning-text, #B45309)',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center'
-                  }}
-                >
-                  <AlertTriangle size={20} />
-                </div>
-                <h2 style={{ fontSize: '1.125rem', fontWeight: 600, margin: 0, color: 'var(--text)' }}>
-                  Replace RSA Keypair?
-                </h2>
-              </div>
-              <button className="btn-icon" onClick={() => setShowReplaceModal(false)}>
-                <X size={20} />
-              </button>
+      <Modal
+        isOpen={showReplaceModal}
+        onClose={() => setShowReplaceModal(false)}
+        title="Replace RSA Keypair?"
+        titleId="replace-rsa-modal-title"
+        icon={AlertTriangle}
+        iconTone="warning"
+        maxWidth="480px"
+        closeDisabled={generatingKey}
+        footer={
+          <>
+            <button type="button" className="btn btn-secondary" onClick={() => setShowReplaceModal(false)} disabled={generatingKey}>
+              Cancel
+            </button>
+            <button type="button" className="btn btn-primary" onClick={handleGenerateAndRegisterKey} disabled={generatingKey}>
+              {generatingKey ? 'Generating...' : 'Confirm & Replace Key'}
+            </button>
+          </>
+        }
+      >
+        <div style={{ fontSize: '0.875rem', color: 'var(--text)', lineHeight: 1.5 }}>
+          <p style={{ margin: '0 0 12px 0' }}>
+            Generating a new RSA keypair will replace your registered public key on the server.
+          </p>
+          <p style={{ margin: 0, color: 'var(--danger-text)', fontWeight: 500 }}>
+            Existing records wrapped to your previous key will become unreadable until the patient re-approves and wraps a new envelope for your new key fingerprint.
+          </p>
+        </div>
+      </Modal>
+
+      <Modal
+        isOpen={Boolean(inspectRecord)}
+        onClose={handleCloseViewer}
+        title="Decrypted Health Record"
+        subtitle="Recovered client-side in browser memory"
+        titleId="decrypted-viewer-modal-title"
+        icon={ShieldCheck}
+        iconTone="teal"
+        maxWidth="640px"
+        footer={
+          <button type="button" className="btn btn-secondary" onClick={handleCloseViewer}>
+            Close &amp; Clear Memory
+          </button>
+        }
+      >
+        <div className="dashboard-stack" style={{ gap: '16px' }}>
+          <div className="detail-tile" style={{ gap: '6px' }}>
+            <div style={{ fontSize: '0.875rem', fontWeight: 600, color: 'var(--text)', overflowWrap: 'anywhere' }}>
+              {decryptedFilename}
             </div>
-            <div style={{ padding: '20px 24px', fontSize: '0.875rem', color: 'var(--text, #0F172A)', lineHeight: 1.5 }}>
-              <p style={{ margin: '0 0 12px 0' }}>
-                Generating a new RSA keypair will replace your registered public key on the server.
-              </p>
-              <p style={{ margin: 0, color: 'var(--danger-text, #B91C1C)', fontWeight: 500 }}>
-                Existing records wrapped to your previous key will become unreadable until the patient re-approves and wraps a new envelope for your new key fingerprint.
-              </p>
+            <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+              Format: {decryptedMime} · Storage: IPFS Content-Addressed · Key: Unwrapped via RSA-OAEP
             </div>
-            <div className="modal-footer" style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
-              <button className="btn btn-secondary" onClick={() => setShowReplaceModal(false)}>
-                Cancel
-              </button>
+          </div>
+
+          {decryptedFileUrl && decryptedMime.startsWith('image/') && (
+            <div style={{ textAlign: 'center', background: 'var(--surface-muted)', padding: '10px', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border)' }}>
+              <img
+                src={decryptedFileUrl}
+                alt={decryptedFilename || 'Decrypted clinical image'}
+                style={{ maxWidth: '100%', maxHeight: '320px', objectFit: 'contain', borderRadius: 'var(--radius-xs)' }}
+              />
+            </div>
+          )}
+
+          {decryptedFileUrl && (
+            <div className="action-row">
               <button
-                className="btn btn-primary"
-                onClick={handleGenerateAndRegisterKey}
-                disabled={generatingKey}
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => {
+                  const targetRec = inspectRecord;
+                  handleCloseViewer();
+                  if (targetRec) {
+                    handleRunAiInsights(targetRec);
+                  }
+                }}
               >
-                {generatingKey ? 'Generating...' : 'Confirm & Replace Key'}
+                <Sparkles size={16} color="var(--primary)" aria-hidden="true" />
+                <span>Scan with AI</span>
               </button>
+              <a
+                href={decryptedFileUrl}
+                download={decryptedFilename}
+                className="btn btn-primary"
+                style={{ flex: 1, justifyContent: 'center' }}
+              >
+                <Download size={16} aria-hidden="true" />
+                <span>Download Plaintext File</span>
+              </a>
+              <a
+                href={decryptedFileUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="btn btn-secondary"
+              >
+                <ExternalLink size={16} aria-hidden="true" />
+                <span>Open Preview</span>
+              </a>
             </div>
-          </div>
+          )}
         </div>
-      )}
-
-      {inspectRecord && (
-        <div className="modal-backdrop" onClick={handleCloseViewer} role="dialog" aria-modal="true">
-          <div className="modal-card" style={{ maxWidth: '640px' }} onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                <div className="icon-badge icon-badge-teal">
-                  <ShieldCheck size={20} />
-                </div>
-                <div>
-                  <h2 style={{ fontSize: '1.125rem', fontWeight: 600, margin: 0, color: 'var(--text)' }}>
-                    Decrypted Health Record
-                  </h2>
-                  <p style={{ margin: 0, fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-                    Recovered client-side in browser memory
-                  </p>
-                </div>
-              </div>
-              <button className="btn-icon" onClick={handleCloseViewer}>
-                <X size={20} />
-              </button>
-            </div>
-
-            <div style={{ padding: '24px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
-              <div style={{ padding: '14px', borderRadius: '8px', background: 'var(--surface-muted)', display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                <div style={{ fontSize: '0.875rem', fontWeight: 600, color: 'var(--text)' }}>
-                  {decryptedFilename}
-                </div>
-                <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-                  Format: {decryptedMime} · Storage: IPFS Content-Addressed · Key: Unwrapped via RSA-OAEP
-                </div>
-              </div>
-
-              {decryptedFileUrl && (
-                <div style={{ display: 'flex', gap: '10px', marginTop: '8px' }}>
-                  <a
-                    href={decryptedFileUrl}
-                    download={decryptedFilename}
-                    className="btn btn-primary"
-                    style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}
-                  >
-                    <Download size={16} />
-                    <span>Download Plaintext File</span>
-                  </a>
-                  <a
-                    href={decryptedFileUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="btn btn-secondary"
-                    style={{ display: 'flex', alignItems: 'center', gap: '6px' }}
-                  >
-                    <ExternalLink size={16} />
-                    <span>Open Preview</span>
-                  </a>
-                </div>
-              )}
-            </div>
-
-            <div className="modal-footer" style={{ display: 'flex', justifyContent: 'flex-end' }}>
-              <button className="btn btn-secondary" onClick={handleCloseViewer}>
-                Close & Clear Memory
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      </Modal>
 
       <BreakGlassModal
         isOpen={showBreakGlassModal}
         onClose={() => setShowBreakGlassModal(false)}
         onSuccess={(grant) => {
-          showToast('Emergency break-glass access granted for 60 minutes.', 'success');
-          fetchAuthorizedRecords();
+          const minutes = grant?.grant_minutes || 60;
+          if (grant?.patient_id) {
+            setEmergencyPatientContext(grant);
+            setActiveTab('records');
+            const count = grant.records_granted ?? grant.record_ids?.length ?? 0;
+            showToast(
+              `Emergency full-patient access unlocked (${count} record${count === 1 ? '' : 's'}) for ${minutes} minutes.`,
+              'success'
+            );
+          } else {
+            showToast(`Emergency break-glass access granted for ${minutes} minutes.`, 'success');
+          }
+          fetchRecords();
           setShowBreakGlassModal(false);
         }}
         defaultRecordId={breakGlassRecordId}

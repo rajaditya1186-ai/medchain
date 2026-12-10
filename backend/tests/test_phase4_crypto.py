@@ -11,12 +11,14 @@ from fastapi.testclient import TestClient
 from app.main import app
 from app.database import get_database
 from app.services.crypto_service import (
+    compute_shannon_entropy,
+    compute_canonical_package_hash
+)
+from tests.crypto_test_helpers import (
     aes_gcm_encrypt,
     aes_gcm_decrypt,
     rsa_oaep_wrap,
     rsa_oaep_unwrap,
-    compute_shannon_entropy,
-    compute_canonical_package_hash
 )
 
 def create_patient_session():

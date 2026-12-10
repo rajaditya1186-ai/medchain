@@ -318,3 +318,79 @@ def test_p2_csrf_jwt_claim_mismatch_returns_403():
     res = c.post("/auth/logout", headers={"X-CSRF-Token": fake_csrf})
     assert res.status_code == 403
     assert "CSRF verification failed" in res.json()["detail"]
+
+
+def test_p2_bearer_header_without_cookie_rejected():
+    c = TestClient(app)
+    email = f"bearer_{uuid.uuid4().hex[:8]}@example.com"
+    reg_res = c.post("/auth/register", json={
+        "name": "Bearer Reject User",
+        "email": email,
+        "password": "BearerRejectPass#2026",
+        "role": "patient"
+    })
+    assert reg_res.status_code == 201
+    token = c.cookies.get("access_token")
+    assert token
+
+    stateless = TestClient(app)
+    res = stateless.get("/users/me", headers={"Authorization": f"Bearer {token}"})
+    assert res.status_code == 401
+
+
+def test_p2_register_invalid_blood_group_rejected():
+    c = TestClient(app)
+    res = c.post("/auth/register", json={
+        "name": "Bad Blood Group",
+        "email": f"badbg_{uuid.uuid4().hex[:8]}@example.com",
+        "password": "ValidPassword#2026",
+        "role": "patient",
+        "blood_group": "X+"
+    })
+    assert res.status_code == 422
+
+
+def test_p2_ip_rate_limit_enforced(monkeypatch):
+    from app.config import settings
+    from app.utils.security import clear_ip_rate_limits
+
+    c = TestClient(app)
+    clear_ip_rate_limits()
+    monkeypatch.setattr(settings, "AUTH_IP_RATE_LIMIT_MAX_REQUESTS", 3)
+    try:
+        for _ in range(3):
+            r = c.post("/auth/login", json={"email": "nobody_rl@example.com", "password": "WrongPassword#1"})
+            assert r.status_code == 401
+        blocked = c.post("/auth/login", json={"email": "nobody_rl@example.com", "password": "WrongPassword#1"})
+        assert blocked.status_code == 429
+    finally:
+        clear_ip_rate_limits()
+
+
+def test_logout_invalidates_pre_logout_jwt_via_token_version():
+    """Calling /auth/logout increments token_version and invalidates prior JWT cookies."""
+    import uuid
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    c = TestClient(app)
+    reg = c.post("/auth/register", json={
+        "name": "Logout Version User",
+        "email": f"logout_tv_{uuid.uuid4().hex[:8]}@example.com",
+        "password": "LogoutPass#2026",
+        "role": "patient",
+    })
+    assert reg.status_code == 201
+    csrf = reg.json()["csrf_token"]
+    saved_cookies = {k: v for k, v in c.cookies.items()}
+
+    assert c.get("/auth/me").status_code == 200
+
+    out = c.post("/auth/logout", headers={"X-CSRF-Token": csrf})
+    assert out.status_code == 200
+
+    stale = TestClient(app)
+    for k, v in saved_cookies.items():
+        stale.cookies.set(k, v)
+    assert stale.get("/auth/me").status_code == 401
+

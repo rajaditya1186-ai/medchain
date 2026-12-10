@@ -12,6 +12,7 @@ contract MedChainLedger {
 
     mapping(bytes32 => RecordEntry) private records;
     mapping(bytes32 => mapping(bytes32 => uint256)) public grantExpiries;
+    mapping(bytes32 => mapping(bytes32 => uint256)) public emergencyExpiries;
 
     event RecordRegistered(
         bytes32 indexed recordKey,
@@ -99,7 +100,7 @@ contract MedChainLedger {
     ) external onlyRelayer {
         require(records[recordKey].exists, "MedChain: Record does not exist");
         require(doctorRef != bytes32(0), "MedChain: Invalid doctor ref");
-        grantExpiries[recordKey][doctorRef] = expiresAt;
+        emergencyExpiries[recordKey][doctorRef] = expiresAt;
         emit EmergencyAccess(recordKey, doctorRef, nullifierHash, expiresAt, block.timestamp);
     }
 
@@ -108,7 +109,10 @@ contract MedChainLedger {
         view
         returns (bool)
     {
-        return records[recordKey].exists && grantExpiries[recordKey][doctorRef] > block.timestamp;
+        return records[recordKey].exists && (
+            grantExpiries[recordKey][doctorRef] > block.timestamp ||
+            emergencyExpiries[recordKey][doctorRef] > block.timestamp
+        );
     }
 
     function getRecord(bytes32 recordKey)

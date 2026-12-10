@@ -1,15 +1,28 @@
 import json
 import base64
 import hashlib
-import os
 import math
-from typing import Dict, Tuple, Optional, List, Any
+import re
+from typing import Dict, Tuple, Optional, Any
 from datetime import datetime, timezone
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives.asymmetric import rsa, padding
-from cryptography.hazmat.primitives import hashes
 
-FORBIDDEN_KEY_NAMES = {"aes_key", "key", "private_key", "secret", "raw_key", "passphrase"}
+_UUID_V4_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+
+def is_valid_uuid_v4(value: Any) -> bool:
+    return isinstance(value, str) and bool(_UUID_V4_RE.match(value))
+
+FORBIDDEN_KEY_NAMES = {
+    "aes_key",
+    "key",
+    "private_key",
+    "secret",
+    "raw_key",
+    "passphrase",
+    "plaintext",
+    "raw_file",
+    "file_bytes",
+    "raw_content"
+}
 ALLOWED_PACKAGE_FIELDS = {"version", "record_id", "algorithm", "iv", "ciphertext"}
 
 def compute_shannon_entropy(data: bytes) -> float:
@@ -41,20 +54,21 @@ def validate_encrypted_package(package_data: Dict[str, Any]) -> Tuple[bool, Opti
         return False, "Invalid package format: expected a JSON object.", None, None
 
     for k in package_data.keys():
-        if k in FORBIDDEN_KEY_NAMES:
-            return False, f"Security violation: Forbidden key '{k}' found in encrypted package.", None, None
+        k_lower = str(k).lower()
+        if k_lower in FORBIDDEN_KEY_NAMES:
+            return False, f"Security violation: Forbidden key '{k_lower}' found in encrypted package.", None, None
         if k not in ALLOWED_PACKAGE_FIELDS:
-            return False, f"Invalid package schema: unexpected key '{k}' found.", None, None
+            return False, "Invalid package schema: unexpected field found.", None, None
 
     if package_data.get("version") != 1:
-        return False, f"Unsupported package version: {package_data.get('version')}. Expected version 1.", None, None
+        return False, "Unsupported package version. Expected version 1.", None, None
 
     if package_data.get("algorithm") != "AES-256-GCM":
-        return False, f"Unsupported algorithm: '{package_data.get('algorithm')}'. Expected AES-256-GCM.", None, None
+        return False, "Unsupported algorithm. Expected AES-256-GCM.", None, None
 
     rec_id = package_data.get("record_id")
-    if not rec_id or not isinstance(rec_id, str):
-        return False, "Missing or invalid 'record_id' in package.", None, None
+    if not is_valid_uuid_v4(rec_id):
+        return False, "Missing or invalid 'record_id' in package: expected lowercase canonical UUID v4.", None, None
 
     iv_str = package_data.get("iv")
     if not iv_str or not isinstance(iv_str, str):
@@ -118,46 +132,3 @@ def generate_crypto_parameter_report(record_doc: Dict[str, Any]) -> Dict[str, An
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "disclaimer": "Self-check of declared parameters — not a FIPS 140 validation or certification."
     }
-
-def aes_gcm_encrypt(plaintext: bytes, record_id: str, key: Optional[bytes] = None) -> Tuple[Dict[str, Any], bytes]:
-    if key is None:
-        key = AESGCM.generate_key(bit_length=256)
-    iv = os.urandom(12)
-    aad = record_id.encode('utf-8')
-    aesgcm = AESGCM(key)
-    ciphertext = aesgcm.encrypt(iv, plaintext, aad)
-    package = {
-        "version": 1,
-        "record_id": record_id,
-        "algorithm": "AES-256-GCM",
-        "iv": base64.b64encode(iv).decode('utf-8'),
-        "ciphertext": base64.b64encode(ciphertext).decode('utf-8')
-    }
-    return package, key
-
-def aes_gcm_decrypt(package: Dict[str, Any], key: bytes) -> bytes:
-    iv = base64.b64decode(package["iv"])
-    ciphertext = base64.b64decode(package["ciphertext"])
-    aad = package["record_id"].encode('utf-8')
-    aesgcm = AESGCM(key)
-    return aesgcm.decrypt(iv, ciphertext, aad)
-
-def rsa_oaep_wrap(aes_key: bytes, public_key: rsa.RSAPublicKey) -> bytes:
-    return public_key.encrypt(
-        aes_key,
-        padding.OAEP(
-            mgf=padding.MGF1(algorithm=hashes.SHA256()),
-            algorithm=hashes.SHA256(),
-            label=None
-        )
-    )
-
-def rsa_oaep_unwrap(wrapped_key: bytes, private_key: rsa.RSAPrivateKey) -> bytes:
-    return private_key.decrypt(
-        wrapped_key,
-        padding.OAEP(
-            mgf=padding.MGF1(algorithm=hashes.SHA256()),
-            algorithm=hashes.SHA256(),
-            label=None
-        )
-    )

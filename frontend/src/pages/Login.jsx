@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import { useAuth } from '../context/AuthContext';
+import { ENABLE_DEMO_LOGIN, DEMO_CREDENTIALS } from '../config/constants';
 import { Shield, Lock, Eye, EyeOff, AlertTriangle, ArrowRight, Database, Siren, Sparkles, User, Stethoscope } from 'lucide-react';
+import { AlertBanner } from '../components/ui';
 
 export default function Login({ onToggleRegister }) {
   const { login } = useAuth();
@@ -35,17 +37,18 @@ export default function Login({ onToggleRegister }) {
   const handleQuickFill = (role) => {
     setActiveDemo(role);
     if (role === 'patient') {
-      const demoPatientEmail = (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.VITE_DEMO_PATIENT_EMAIL) || 'jane.patient@demo.medchain';
-      const demoPatientPass = (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.VITE_DEMO_PATIENT_PASSWORD) || 'PatientSecure#2026';
-      setEmail(demoPatientEmail);
-      setPassword(demoPatientPass);
+      setEmail(DEMO_CREDENTIALS.patientEmail);
+      setPassword(DEMO_CREDENTIALS.patientPassword);
     } else {
-      const demoDoctorEmail = (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.VITE_DEMO_DOCTOR_EMAIL) || 'dr.clinician@demo.medchain';
-      const demoDoctorPass = (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.VITE_DEMO_DOCTOR_PASSWORD) || 'DoctorSecure#2026';
-      setEmail(demoDoctorEmail);
-      setPassword(demoDoctorPass);
+      setEmail(DEMO_CREDENTIALS.doctorEmail);
+      setPassword(DEMO_CREDENTIALS.doctorPassword);
     }
   };
+
+  const hasDemoCredentials =
+    ENABLE_DEMO_LOGIN &&
+    Boolean(DEMO_CREDENTIALS.patientEmail && DEMO_CREDENTIALS.patientPassword) &&
+    Boolean(DEMO_CREDENTIALS.doctorEmail && DEMO_CREDENTIALS.doctorPassword);
 
   const isLockout = error && (error.toLowerCase().includes('locked') || error.toLowerCase().includes('429'));
 
@@ -53,7 +56,7 @@ export default function Login({ onToggleRegister }) {
     <div className="auth-split-layout">
       <div className="auth-split-banner">
         <div className="auth-brand-badge">
-          <div className="auth-brand-icon-box">
+          <div className="auth-brand-icon-box" aria-hidden="true">
             <Shield size={24} color="#38BDF8" />
           </div>
           <div className="auth-brand-meta">
@@ -67,8 +70,8 @@ export default function Login({ onToggleRegister }) {
 
         <div className="auth-banner-content">
           <div className="auth-eyebrow">
-            <Sparkles size={13} />
-            Cryptographic Custody v2
+            <Sparkles size={13} aria-hidden="true" />
+            <span>Cryptographic Custody v2</span>
           </div>
           <h1 className="auth-banner-heading">
             Decentralized EHR with Patient Cryptographic Custody
@@ -79,7 +82,7 @@ export default function Login({ onToggleRegister }) {
 
           <div className="security-pillars-list">
             <div className="security-pillar-card">
-              <div className="pillar-icon-box teal">
+              <div className="pillar-icon-box teal" aria-hidden="true">
                 <Lock size={18} color="#2DD4BF" />
               </div>
               <div>
@@ -94,7 +97,7 @@ export default function Login({ onToggleRegister }) {
             </div>
 
             <div className="security-pillar-card">
-              <div className="pillar-icon-box blue">
+              <div className="pillar-icon-box blue" aria-hidden="true">
                 <Database size={18} color="#60A5FA" />
               </div>
               <div>
@@ -109,7 +112,7 @@ export default function Login({ onToggleRegister }) {
             </div>
 
             <div className="security-pillar-card">
-              <div className="pillar-icon-box red">
+              <div className="pillar-icon-box red" aria-hidden="true">
                 <Siren size={18} color="#F87171" />
               </div>
               <div>
@@ -126,7 +129,7 @@ export default function Login({ onToggleRegister }) {
         </div>
 
         <div className="auth-banner-footer">
-          <span className="dot-indicator"></span>
+          <span className="dot-indicator" aria-hidden="true" />
           <span>NIST SP 800-63B-4 screening · Stateless double-submit CSRF · Strict SameSite cookies</span>
         </div>
       </div>
@@ -135,12 +138,10 @@ export default function Login({ onToggleRegister }) {
         <div className="auth-form-card">
           <div className="auth-form-header">
             <div className="auth-form-header-badge">
-              <Shield size={13} />
+              <Shield size={13} aria-hidden="true" />
               <span>CLINICAL AUTHENTICATION</span>
             </div>
-            <h2 className="auth-form-title">
-              Sign in to MedChain
-            </h2>
+            <h2 className="auth-form-title">Sign in to MedChain</h2>
             <p className="auth-form-subtitle">
               Access patient records or clinician consultation workspace
             </p>
@@ -149,25 +150,24 @@ export default function Login({ onToggleRegister }) {
           {isLockout ? (
             <div className="alert-lockout" role="alert" id="auth-error-desc">
               <div style={{ display: 'flex', gap: '12px' }}>
-                <AlertTriangle size={20} color="#DC2626" style={{ flexShrink: 0, marginTop: '2px' }} />
+                <AlertTriangle size={20} color="var(--danger)" style={{ flexShrink: 0, marginTop: '2px' }} aria-hidden="true" />
                 <div>
-                  <div style={{ fontWeight: 700, color: '#991B1B', fontSize: '0.875rem', marginBottom: '4px' }}>
+                  <div style={{ fontWeight: 700, color: 'var(--danger-text)', fontSize: '0.875rem', marginBottom: '4px' }}>
                     Brute-Force Lockout Activated (HTTP 429)
                   </div>
-                  <div style={{ color: '#B91C1C', fontSize: '0.8125rem', lineHeight: 1.5 }}>
+                  <div style={{ color: 'var(--danger-text)', fontSize: '0.8125rem', lineHeight: 1.5 }}>
                     {error}
                   </div>
-                  <div style={{ fontSize: '0.75rem', color: '#7F1D1D', marginTop: '6px', fontWeight: 600 }}>
+                  <div style={{ fontSize: '0.75rem', color: 'var(--danger-text)', marginTop: '6px', fontWeight: 600 }}>
                     Defense policy: 5 consecutive failed attempts trigger a 15-minute lockout.
                   </div>
                 </div>
               </div>
             </div>
           ) : error ? (
-            <div className="alert alert-danger" role="alert" id="auth-error-desc">
-              <AlertTriangle size={18} color="#DC2626" style={{ flexShrink: 0 }} />
-              <span style={{ fontSize: '0.875rem' }}>{error}</span>
-            </div>
+            <AlertBanner variant="danger" id="auth-error-desc" style={{ marginBottom: '18px' }}>
+              {error}
+            </AlertBanner>
           ) : null}
 
           <form onSubmit={handleSubmit} noValidate>
@@ -184,7 +184,7 @@ export default function Login({ onToggleRegister }) {
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="name@organization.com"
                   className="form-input"
-                  aria-describedby={error ? "auth-error-desc" : undefined}
+                  aria-describedby={error ? 'auth-error-desc' : undefined}
                   autoComplete="email"
                 />
               </div>
@@ -199,24 +199,24 @@ export default function Login({ onToggleRegister }) {
               <div className="form-input-wrap">
                 <input
                   id="login-password"
-                  type={showPassword ? "text" : "password"}
+                  type={showPassword ? 'text' : 'password'}
                   required
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="Enter your password"
                   className="form-input"
                   style={{ paddingRight: '42px' }}
-                  aria-describedby={error ? "auth-error-desc" : undefined}
+                  aria-describedby={error ? 'auth-error-desc' : undefined}
                   autoComplete="current-password"
                 />
                 <button
                   type="button"
                   onClick={() => setShowPassword(!showPassword)}
                   className="password-toggle-btn"
-                  title={showPassword ? "Hide password" : "Show password"}
-                  aria-label={showPassword ? "Hide password" : "Show password"}
+                  title={showPassword ? 'Hide password' : 'Show password'}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
                 >
-                  {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                  {showPassword ? <EyeOff size={16} aria-hidden="true" /> : <Eye size={16} aria-hidden="true" />}
                 </button>
               </div>
             </div>
@@ -225,67 +225,65 @@ export default function Login({ onToggleRegister }) {
               type="submit"
               disabled={loading}
               className="auth-submit-btn"
-              aria-busy={loading ? "true" : "false"}
+              aria-busy={loading ? 'true' : 'false'}
             >
               {loading ? (
                 <>
-                  <span className="spinner-inline"></span>
+                  <span className="spinner-inline" aria-hidden="true" />
                   <span>Verifying Credentials...</span>
                 </>
               ) : (
                 <>
                   <span>Sign In</span>
-                  <ArrowRight size={16} />
+                  <ArrowRight size={16} aria-hidden="true" />
                 </>
               )}
             </button>
           </form>
 
-          <div className="quickfill-section">
-            <div className="quickfill-header">
-              <span className="quickfill-title">
-                <Sparkles size={13} color="#0D9488" />
-                1-Click Demo Credentials
-              </span>
-              <span className="quickfill-pill">Instant Fill</span>
+          {hasDemoCredentials && (
+            <div className="quickfill-section">
+              <div className="quickfill-header">
+                <span className="quickfill-title">
+                  <Sparkles size={13} color="var(--teal)" aria-hidden="true" />
+                  <span>1-Click Demo Credentials</span>
+                </span>
+                <span className="quickfill-pill">Instant Fill</span>
+              </div>
+              <div className="quickfill-grid">
+                <button
+                  type="button"
+                  onClick={() => handleQuickFill('patient')}
+                  className={`quickfill-btn patient ${activeDemo === 'patient' ? 'active' : ''}`}
+                >
+                  <div className="quickfill-icon-box patient" aria-hidden="true">
+                    <User size={16} />
+                  </div>
+                  <div>
+                    <div className="quickfill-text-title">Demo Patient</div>
+                    <div className="quickfill-text-sub">Jane Patient (AES Vault)</div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleQuickFill('doctor')}
+                  className={`quickfill-btn doctor ${activeDemo === 'doctor' ? 'active' : ''}`}
+                >
+                  <div className="quickfill-icon-box doctor" aria-hidden="true">
+                    <Stethoscope size={16} />
+                  </div>
+                  <div>
+                    <div className="quickfill-text-title">Demo Doctor</div>
+                    <div className="quickfill-text-sub">Dr. Clinician (RSA-OAEP)</div>
+                  </div>
+                </button>
+              </div>
             </div>
-            <div className="quickfill-grid">
-              <button
-                type="button"
-                onClick={() => handleQuickFill('patient')}
-                className={`quickfill-btn patient ${activeDemo === 'patient' ? 'active' : ''}`}
-              >
-                <div className="quickfill-icon-box patient">
-                  <User size={16} />
-                </div>
-                <div>
-                  <div className="quickfill-text-title">Demo Patient</div>
-                  <div className="quickfill-text-sub">Jane Patient (AES Vault)</div>
-                </div>
-              </button>
-              <button
-                type="button"
-                onClick={() => handleQuickFill('doctor')}
-                className={`quickfill-btn doctor ${activeDemo === 'doctor' ? 'active' : ''}`}
-              >
-                <div className="quickfill-icon-box doctor">
-                  <Stethoscope size={16} />
-                </div>
-                <div>
-                  <div className="quickfill-text-title">Demo Doctor</div>
-                  <div className="quickfill-text-sub">Dr. Clinician (RSA-OAEP)</div>
-                </div>
-              </button>
-            </div>
-          </div>
+          )}
 
           <div className="auth-card-footer">
-            Don't have an account yet?{' '}
-            <button
-              type="button"
-              onClick={onToggleRegister}
-              className="auth-card-link-btn"
-            >
+            Don&apos;t have an account yet?{' '}
+            <button type="button" onClick={onToggleRegister} className="auth-card-link-btn">
               Create MedChain Account
             </button>
           </div>

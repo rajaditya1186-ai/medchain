@@ -1,12 +1,8 @@
 import React, { useState } from 'react';
 import { useAuth } from '../context/AuthContext';
-import { Shield, Lock, Eye, EyeOff, AlertTriangle, ArrowRight, Database, Siren, Check, X, User, Stethoscope, Sparkles } from 'lucide-react';
-
-const COMMON_BLOCKLIST = [
-  'password', 'password123', 'password123!', 'admin', 'admin123', 'admin123!',
-  '12345678', 'welcome123', 'welcome123!', 'medchain', 'medchain123', 'medchain123!',
-  'doctor123', 'doctor123!', 'patient123', 'patient123!'
-];
+import { DISALLOWED_COMMON_PASSWORDS } from '../config/constants';
+import { Shield, Lock, Eye, EyeOff, ArrowRight, Database, Siren, Check, X, User, Stethoscope, Sparkles } from 'lucide-react';
+import { AlertBanner } from '../components/ui';
 
 export default function Register({ onToggleLogin }) {
   const { register } = useAuth();
@@ -17,7 +13,7 @@ export default function Register({ onToggleLogin }) {
   const [showPassword, setShowPassword] = useState(false);
 
   const [dateOfBirth, setDateOfBirth] = useState('');
-  const [bloodGroup, setBloodGroup] = useState('O+');
+  const [bloodGroup, setBloodGroup] = useState('');
 
   const [specialization, setSpecialization] = useState('');
   const [licenseNumber, setLicenseNumber] = useState('');
@@ -29,8 +25,12 @@ export default function Register({ onToggleLogin }) {
   const checkLength = password.length >= 8 && password.length <= 128;
   const checkCase = /[A-Z]/.test(password) && /[a-z]/.test(password);
   const checkDigitSymbol = /[0-9]/.test(password) && /[^A-Za-z0-9]/.test(password);
-  const checkBlocklist = password.length > 0 && !COMMON_BLOCKLIST.includes(password.toLowerCase().trim());
-  const isEmailInPassword = email && email.includes('@') && email.split('@')[0].length >= 3 && password.toLowerCase().includes(email.split('@')[0].toLowerCase());
+  const checkBlocklist = password.length > 0 && !DISALLOWED_COMMON_PASSWORDS.includes(password.toLowerCase().trim());
+  const isEmailInPassword =
+    email &&
+    email.includes('@') &&
+    email.split('@')[0].length >= 3 &&
+    password.toLowerCase().includes(email.split('@')[0].toLowerCase());
   const isPasswordValid = checkLength && checkCase && checkDigitSymbol && checkBlocklist && !isEmailInPassword;
 
   const handleSubmit = async (e) => {
@@ -94,7 +94,7 @@ export default function Register({ onToggleLogin }) {
     <div className="auth-split-layout">
       <div className="auth-split-banner">
         <div className="auth-brand-badge">
-          <div className="auth-brand-icon-box">
+          <div className="auth-brand-icon-box" aria-hidden="true">
             <Shield size={24} color="#38BDF8" />
           </div>
           <div className="auth-brand-meta">
@@ -108,19 +108,17 @@ export default function Register({ onToggleLogin }) {
 
         <div className="auth-banner-content">
           <div className="auth-eyebrow">
-            <Sparkles size={13} />
-            Cryptographic Custody v2
+            <Sparkles size={13} aria-hidden="true" />
+            <span>Cryptographic Custody v2</span>
           </div>
-          <h1 className="auth-banner-heading">
-            Create Your Cryptographic EHR Identity
-          </h1>
+          <h1 className="auth-banner-heading">Create Your Cryptographic EHR Identity</h1>
           <p className="auth-banner-desc">
             Choose whether you are registering as a patient holding private AES-256-GCM vault keys or a clinician registering an asymmetric RSA-OAEP public key.
           </p>
 
           <div className="security-pillars-list">
             <div className="security-pillar-card">
-              <div className="pillar-icon-box teal">
+              <div className="pillar-icon-box teal" aria-hidden="true">
                 <Lock size={18} color="#2DD4BF" />
               </div>
               <div>
@@ -135,7 +133,7 @@ export default function Register({ onToggleLogin }) {
             </div>
 
             <div className="security-pillar-card">
-              <div className="pillar-icon-box blue">
+              <div className="pillar-icon-box blue" aria-hidden="true">
                 <Database size={18} color="#60A5FA" />
               </div>
               <div>
@@ -150,7 +148,7 @@ export default function Register({ onToggleLogin }) {
             </div>
 
             <div className="security-pillar-card">
-              <div className="pillar-icon-box red">
+              <div className="pillar-icon-box red" aria-hidden="true">
                 <Siren size={18} color="#F87171" />
               </div>
               <div>
@@ -167,70 +165,69 @@ export default function Register({ onToggleLogin }) {
         </div>
 
         <div className="auth-banner-footer">
-          <span className="dot-indicator"></span>
+          <span className="dot-indicator" aria-hidden="true" />
           <span>NIST SP 800-63B-4 screening · Stateless double-submit CSRF · Strict SameSite cookies</span>
         </div>
       </div>
 
       <div className="auth-split-form-panel">
-        <div className="auth-form-card" style={{ maxWidth: '520px' }}>
+        <div className="auth-form-card wide">
           <div className="auth-form-header">
             <div className="auth-form-header-badge">
-              <Shield size={13} />
+              <Shield size={13} aria-hidden="true" />
               <span>IDENTITY REGISTRATION</span>
             </div>
-            <h2 className="auth-form-title">
-              Create Account
-            </h2>
+            <h2 className="auth-form-title">Create Account</h2>
             <p className="auth-form-subtitle">
               Select your role and configure your cryptographic profile
             </p>
           </div>
 
           <div style={{ marginBottom: '22px' }}>
-            <label className="form-label" style={{ marginBottom: '8px' }}>
+            <div className="form-label" style={{ marginBottom: '8px' }}>
               Select System Role
-            </label>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+            </div>
+            <div className="form-grid-2">
               <button
                 type="button"
+                aria-pressed={role === 'patient'}
                 onClick={() => setRole('patient')}
                 className={`role-select-card ${role === 'patient' ? 'selected' : ''}`}
               >
-                <div className="role-icon-circle">
-                  <User size={20} color={role === 'patient' ? '#2563EB' : '#64748B'} />
+                <div className="role-icon-circle" aria-hidden="true">
+                  <User size={20} color={role === 'patient' ? 'var(--primary)' : 'var(--text-muted)'} />
                 </div>
                 <div style={{ textAlign: 'left' }}>
-                  <div style={{ fontWeight: 700, fontSize: '0.9375rem', color: '#0F172A' }}>Patient</div>
-                  <div style={{ fontSize: '0.75rem', color: '#64748B' }}>AES-256 Vault Owner</div>
+                  <div style={{ fontWeight: 700, fontSize: '0.9375rem', color: 'var(--text)' }}>Patient</div>
+                  <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>AES-256 Vault Owner</div>
                 </div>
               </button>
 
               <button
                 type="button"
+                aria-pressed={role === 'doctor'}
                 onClick={() => setRole('doctor')}
                 className={`role-select-card ${role === 'doctor' ? 'selected' : ''}`}
               >
-                <div className="role-icon-circle">
-                  <Stethoscope size={20} color={role === 'doctor' ? '#2563EB' : '#64748B'} />
+                <div className="role-icon-circle" aria-hidden="true">
+                  <Stethoscope size={20} color={role === 'doctor' ? 'var(--primary)' : 'var(--text-muted)'} />
                 </div>
                 <div style={{ textAlign: 'left' }}>
-                  <div style={{ fontWeight: 700, fontSize: '0.9375rem', color: '#0F172A' }}>Doctor</div>
-                  <div style={{ fontSize: '0.75rem', color: '#64748B' }}>Clinician Workspace</div>
+                  <div style={{ fontWeight: 700, fontSize: '0.9375rem', color: 'var(--text)' }}>Doctor</div>
+                  <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Clinician Workspace</div>
                 </div>
               </button>
             </div>
           </div>
 
           {error && (
-            <div className="alert alert-danger" role="alert" id="register-error-desc" style={{ marginBottom: '18px' }}>
-              <AlertTriangle size={18} color="#DC2626" style={{ flexShrink: 0 }} />
-              <span style={{ fontSize: '0.875rem' }}>{error}</span>
-            </div>
+            <AlertBanner variant="danger" id="register-error-desc" style={{ marginBottom: '18px' }}>
+              {error}
+            </AlertBanner>
           )}
 
           <form onSubmit={handleSubmit} noValidate>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px', marginBottom: '14px' }}>
+            <div className="form-grid-2" style={{ marginBottom: '14px' }}>
               <div className="form-group" style={{ margin: 0 }}>
                 <label htmlFor="reg-name" className="form-label">
                   Full Name
@@ -243,6 +240,7 @@ export default function Register({ onToggleLogin }) {
                   onChange={(e) => setName(e.target.value)}
                   placeholder={role === 'patient' ? 'Jane Doe' : 'Dr. Sarah Connor'}
                   className="form-input"
+                  aria-describedby={error ? 'register-error-desc' : undefined}
                   autoComplete="name"
                 />
               </div>
@@ -259,6 +257,7 @@ export default function Register({ onToggleLogin }) {
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="name@hospital.org"
                   className="form-input"
+                  aria-describedby={error ? 'register-error-desc' : undefined}
                   autoComplete="email"
                 />
               </div>
@@ -271,45 +270,46 @@ export default function Register({ onToggleLogin }) {
               <div className="form-input-wrap">
                 <input
                   id="reg-password"
-                  type={showPassword ? "text" : "password"}
+                  type={showPassword ? 'text' : 'password'}
                   required
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="Create complex password"
                   className="form-input"
                   style={{ paddingRight: '40px' }}
+                  aria-describedby={error ? 'register-error-desc' : undefined}
                   autoComplete="new-password"
                 />
                 <button
                   type="button"
                   onClick={() => setShowPassword(!showPassword)}
                   className="password-toggle-btn"
-                  title={showPassword ? "Hide password" : "Show password"}
-                  aria-label={showPassword ? "Hide password" : "Show password"}
+                  title={showPassword ? 'Hide password' : 'Show password'}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
                 >
-                  {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                  {showPassword ? <EyeOff size={16} aria-hidden="true" /> : <Eye size={16} aria-hidden="true" />}
                 </button>
               </div>
 
               <div className="password-checklist">
-                <div style={{ fontSize: '0.75rem', fontWeight: 700, color: '#475569', marginBottom: '6px' }}>
+                <div style={{ fontSize: '0.75rem', fontWeight: 700, color: 'var(--text-muted)', marginBottom: '6px' }}>
                   Password Security Checklist (Policy Screened):
                 </div>
                 <div className="checklist-grid">
                   <div className={`checklist-item ${checkLength ? 'valid' : ''}`}>
-                    {checkLength ? <Check size={13} color="#16A34A" /> : <X size={13} color="#94A3B8" />}
+                    {checkLength ? <Check size={13} color="var(--success)" aria-hidden="true" /> : <X size={13} color="var(--text-light)" aria-hidden="true" />}
                     <span>8 to 128 characters</span>
                   </div>
                   <div className={`checklist-item ${checkCase ? 'valid' : ''}`}>
-                    {checkCase ? <Check size={13} color="#16A34A" /> : <X size={13} color="#94A3B8" />}
-                    <span>Upper & lowercase</span>
+                    {checkCase ? <Check size={13} color="var(--success)" aria-hidden="true" /> : <X size={13} color="var(--text-light)" aria-hidden="true" />}
+                    <span>Upper &amp; lowercase</span>
                   </div>
                   <div className={`checklist-item ${checkDigitSymbol ? 'valid' : ''}`}>
-                    {checkDigitSymbol ? <Check size={13} color="#16A34A" /> : <X size={13} color="#94A3B8" />}
-                    <span>Number & symbol</span>
+                    {checkDigitSymbol ? <Check size={13} color="var(--success)" aria-hidden="true" /> : <X size={13} color="var(--text-light)" aria-hidden="true" />}
+                    <span>Number &amp; symbol</span>
                   </div>
                   <div className={`checklist-item ${checkBlocklist ? 'valid' : ''}`}>
-                    {checkBlocklist ? <Check size={13} color="#16A34A" /> : <X size={13} color="#94A3B8" />}
+                    {checkBlocklist ? <Check size={13} color="var(--success)" aria-hidden="true" /> : <X size={13} color="var(--text-light)" aria-hidden="true" />}
                     <span>Not in common blocklist</span>
                   </div>
                 </div>
@@ -317,7 +317,7 @@ export default function Register({ onToggleLogin }) {
             </div>
 
             {role === 'patient' ? (
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px', marginBottom: '20px' }}>
+              <div className="form-grid-2" style={{ marginBottom: '20px' }}>
                 <div className="form-group" style={{ margin: 0 }}>
                   <label htmlFor="reg-dob" className="form-label">
                     Date of Birth
@@ -340,6 +340,7 @@ export default function Register({ onToggleLogin }) {
                     onChange={(e) => setBloodGroup(e.target.value)}
                     className="form-input"
                   >
+                    <option value="">Unknown / not specified</option>
                     <option value="O+">O positive (O+)</option>
                     <option value="O-">O negative (O-)</option>
                     <option value="A+">A positive (A+)</option>
@@ -353,7 +354,7 @@ export default function Register({ onToggleLogin }) {
               </div>
             ) : (
               <div style={{ marginBottom: '20px' }}>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px', marginBottom: '14px' }}>
+                <div className="form-grid-2" style={{ marginBottom: '14px' }}>
                   <div className="form-group" style={{ margin: 0 }}>
                     <label htmlFor="reg-spec" className="form-label">
                       Specialization
@@ -401,17 +402,17 @@ export default function Register({ onToggleLogin }) {
               type="submit"
               disabled={loading}
               className="auth-submit-btn"
-              aria-busy={loading ? "true" : "false"}
+              aria-busy={loading ? 'true' : 'false'}
             >
               {loading ? (
                 <>
-                  <span className="spinner-inline"></span>
+                  <span className="spinner-inline" aria-hidden="true" />
                   <span>Registering Identity...</span>
                 </>
               ) : (
                 <>
-                  <span>Create Account & Sign In</span>
-                  <ArrowRight size={16} />
+                  <span>Create Account &amp; Sign In</span>
+                  <ArrowRight size={16} aria-hidden="true" />
                 </>
               )}
             </button>
@@ -419,11 +420,7 @@ export default function Register({ onToggleLogin }) {
 
           <div className="auth-card-footer">
             Already registered on MedChain?{' '}
-            <button
-              type="button"
-              onClick={onToggleLogin}
-              className="auth-card-link-btn"
-            >
+            <button type="button" onClick={onToggleLogin} className="auth-card-link-btn">
               Sign In Instead
             </button>
           </div>

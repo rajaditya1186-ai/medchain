@@ -21,10 +21,12 @@ from cryptography.exceptions import InvalidTag
 from app.main import app
 from app.database import get_database
 from app.services.crypto_service import (
-    aes_gcm_encrypt,
-    aes_gcm_decrypt,
     compute_shannon_entropy,
     compute_canonical_package_hash
+)
+from tests.crypto_test_helpers import (
+    aes_gcm_encrypt,
+    aes_gcm_decrypt,
 )
 from app.services.blockchain_service import blockchain_service
 from app.services.ai_service import MANDATORY_AI_DISCLAIMER
@@ -94,14 +96,21 @@ def main():
         d_id = d_data["id"]
         d_csrf = d_data["csrf_token"]
 
-        no_csrf_res = p_client.post("/records/validate-raw", files={
-            "file": ("test.pdf", io.BytesIO(b"%PDF-1.4 test"), "application/pdf")
-        })
+        csrf_probe_rec_id = str(uuid.uuid4())
+        csrf_probe_pkg, _ = aes_gcm_encrypt(b"%PDF-1.4 csrf check %%EOF", csrf_probe_rec_id)
+        csrf_probe_payload = {
+            "record_id": csrf_probe_rec_id,
+            "filename": "csrf_probe.pdf",
+            "file_type": "application/pdf",
+            "package": csrf_probe_pkg
+        }
+
+        no_csrf_res = p_client.post("/records/upload", json=csrf_probe_payload)
         assert no_csrf_res.status_code == 403, f"Expected 403 for missing CSRF, got {no_csrf_res.status_code}"
 
         wrong_csrf_res = p_client.post(
-            "/records/validate-raw",
-            files={"file": ("test.pdf", io.BytesIO(b"%PDF-1.4 test"), "application/pdf")},
+            "/records/upload",
+            json=csrf_probe_payload,
             headers={"X-CSRF-Token": "invalid_csrf_token_xyz"}
         )
         assert wrong_csrf_res.status_code == 403, f"Expected 403 for invalid CSRF, got {wrong_csrf_res.status_code}"
@@ -225,12 +234,20 @@ def main():
 
     try:
         fake_exe = b"MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00\xff\xff\x00\x00This program cannot be run in DOS mode."
-        spoof_res = p_client.post(
+        gone_res = p_client.post(
             "/records/validate-raw",
             files={"file": ("malicious.pdf", io.BytesIO(fake_exe), "application/pdf")},
             headers={"X-CSRF-Token": p_csrf}
         )
-        assert spoof_res.status_code == 400, f"Expected 400 for magic-byte spoof, got {spoof_res.status_code}"
+        assert gone_res.status_code == 410, f"Expected 410 Gone for disabled validate-raw route, got {gone_res.status_code}"
+
+        multipart_res = p_client.post(
+            "/records/upload",
+            files={"file": ("raw_plaintext.pdf", io.BytesIO(raw_clinical_bytes), "application/pdf")},
+            data={"record_id": str(uuid.uuid4())},
+            headers={"X-CSRF-Token": p_csrf}
+        )
+        assert multipart_res.status_code == 400, f"Expected 400 for multipart upload rejection, got {multipart_res.status_code}"
 
         forbidden_pkg = dict(pkg)
         forbidden_pkg["private_key"] = base64.b64encode(os.urandom(32)).decode("utf-8")
@@ -382,7 +399,7 @@ def main():
         assert len(wrapped_doc_key) == 256
         wrapped_doc_b64 = base64.b64encode(wrapped_doc_key).decode("utf-8")
 
-        exp_dt = datetime.now(timezone.utc) + timedelta(hours=24)
+        exp_dt = datetime.now(timezone.utc) + timedelta(minutes=60)
         exp_iso = exp_dt.isoformat()
 
         app_res = p_client.post(

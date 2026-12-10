@@ -1,11 +1,13 @@
 import os
 import sys
 from datetime import datetime, timezone
+import fastapi
 try:
     import psutil
 except ImportError:
     psutil = None
 from fastapi import APIRouter, Depends
+from app.config import settings
 from app.database import get_database_status
 from app.services.ipfs_service import get_ipfs_health
 from app.services.blockchain_service import blockchain_service
@@ -27,9 +29,9 @@ def health_check():
 
 @router.get("/health/system")
 def system_health(current_user: dict = Depends(get_current_user)):
-    rss_mb = 42.5
-    vms_mb = 128.0
-    cpu_pct = 1.0
+    rss_mb = 0.0
+    vms_mb = 0.0
+    cpu_pct = 0.0
     if psutil:
         try:
             proc = psutil.Process(os.getpid())
@@ -40,13 +42,15 @@ def system_health(current_user: dict = Depends(get_current_user)):
         except Exception:
             pass
 
+    cookie_policy = "SameSite=Strict; Secure" if settings.COOKIE_SECURE else "SameSite=Strict"
+
     return {
         "status": "operational",
         "server_time": datetime.now(timezone.utc).isoformat(),
         "runtime": {
             "python_version": sys.version.split()[0],
             "platform": sys.platform,
-            "fastapi_version": "0.110+"
+            "fastapi_version": fastapi.__version__
         },
         "memory": {
             "rss_mb": rss_mb,
@@ -59,22 +63,6 @@ def system_health(current_user: dict = Depends(get_current_user)):
             "correlation_id": "enabled",
             "security_headers": "enforced",
             "csrf_protection": "stateless_double_submit",
-            "cookie_policy": "SameSite=Strict"
+            "cookie_policy": cookie_policy
         }
-    }
-
-@router.get("/placeholder/patient")
-def placeholder_patient():
-    return {
-        "role": "patient",
-        "status": "active",
-        "message": "Patient dashboard view placeholder"
-    }
-
-@router.get("/placeholder/doctor")
-def placeholder_doctor():
-    return {
-        "role": "doctor",
-        "status": "active",
-        "message": "Doctor dashboard view placeholder"
     }

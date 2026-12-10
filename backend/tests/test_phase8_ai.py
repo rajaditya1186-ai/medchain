@@ -154,7 +154,7 @@ def test_p8_t01_owner_and_doctor_summarize_synthetic_pdf():
     rec_id = str(uuid.uuid4())
     raw_key, _ = upload_encrypted_record_for_patient(patient, rec_id)
 
-    app_res = approve_doctor_access(patient, doctor, rec_id, raw_key, timedelta(hours=24))
+    app_res = approve_doctor_access(patient, doctor, rec_id, raw_key, timedelta(minutes=60))
     assert app_res.status_code == 200
 
     pdf_path = "ai/fixtures/sample_clinical_report.pdf"
@@ -210,7 +210,7 @@ def test_p8_t02_vitals_anomalies_flag_injected_spike():
     rec_id = str(uuid.uuid4())
     raw_key, _ = upload_encrypted_record_for_patient(patient, rec_id)
 
-    app_res = approve_doctor_access(patient, doctor, rec_id, raw_key, timedelta(hours=24))
+    app_res = approve_doctor_access(patient, doctor, rec_id, raw_key, timedelta(minutes=60))
     assert app_res.status_code == 200
 
     fixtures_path = "ai/fixtures/synthetic_vitals.json"
@@ -261,7 +261,7 @@ def test_p8_t03_unauthorized_revoked_and_expired_doctors_get_403():
     doc_revoked = create_doctor_session(name="Dr. To Be Revoked", email_prefix="p8_doc3b")
     doc_expired = create_doctor_session(name="Dr. Past Expiry", email_prefix="p8_doc3c")
 
-    approve_doctor_access(patient, doc_revoked, rec_id, raw_key, timedelta(hours=24))
+    approve_doctor_access(patient, doc_revoked, rec_id, raw_key, timedelta(minutes=60))
     revoke_res = patient["client"].post(
         "/access/revoke",
         json={"record_id": rec_id, "doctor_id": doc_revoked["user_id"]},
@@ -269,7 +269,7 @@ def test_p8_t03_unauthorized_revoked_and_expired_doctors_get_403():
     )
     assert revoke_res.status_code == 200
 
-    approve_doctor_access(patient, doc_expired, rec_id, raw_key, timedelta(hours=24))
+    approve_doctor_access(patient, doc_expired, rec_id, raw_key, timedelta(minutes=60))
     db = get_database()
     past_iso = (datetime.now(timezone.utc) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
     db.records.update_one(
@@ -374,3 +374,269 @@ def test_p8_t05_deterministic_fallback_identity():
     assert body1["engine"] == body2["engine"] == "extractive_fallback"
     assert body1["disclaimer"] == body2["disclaimer"] == MANDATORY_AI_DISCLAIMER
     assert json.dumps(body1, sort_keys=True) == json.dumps(body2, sort_keys=True)
+
+def test_p8_t06_large_over_1mib_stream_uses_no_temp_files():
+    patient = create_patient_session(name="Memory Stream Patient", email_prefix="p8_pat6")
+    rec_id = str(uuid.uuid4())
+    upload_encrypted_record_for_patient(patient, rec_id)
+
+    sentinel = b"LARGE_STREAM_MEMORY_ONLY_CHECK_2026"
+    padding_text = b"Patient denies acute chest pain. Vitals remain stable. " * 25000
+    large_pdf_surrogate = b"%PDF-1.4\n" + sentinel + b"\n" + padding_text + b"\n%%EOF"
+    assert len(large_pdf_surrogate) > 1024 * 1024
+
+    created_temp_files = []
+    orig_tempfile = tempfile.SpooledTemporaryFile
+    orig_named = tempfile.NamedTemporaryFile
+
+    def fail_on_spooled(*args, **kwargs):
+        created_temp_files.append("SpooledTemporaryFile")
+        return orig_tempfile(*args, **kwargs)
+
+    def fail_on_named(*args, **kwargs):
+        created_temp_files.append("NamedTemporaryFile")
+        return orig_named(*args, **kwargs)
+
+    tempfile.SpooledTemporaryFile = fail_on_spooled
+    tempfile.NamedTemporaryFile = fail_on_named
+    try:
+        res = patient["client"].post(
+            "/ai/summarize",
+            data={"record_id": rec_id, "force_fallback": "true"},
+            files={"file": ("large_report.pdf", large_pdf_surrogate, "application/pdf")},
+            headers=patient["headers"]
+        )
+    finally:
+        tempfile.SpooledTemporaryFile = orig_tempfile
+        tempfile.NamedTemporaryFile = orig_named
+
+    assert res.status_code == 200
+    assert created_temp_files == []
+
+
+
+def test_p8_nan_and_oversized_visits_rejected():
+    import uuid
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    c = TestClient(app)
+    reg = c.post("/auth/register", json={
+        "name": "AI NaN Tester",
+        "email": f"ainan_{uuid.uuid4().hex[:8]}@example.com",
+        "password": "AiNanPass#2026",
+        "role": "patient",
+    })
+    assert reg.status_code == 201
+    headers = {"X-CSRF-Token": c.cookies.get("csrf_token"), "Content-Type": "application/json"}
+
+    nan_body = '{"visits": [{"date": "2026-01-01", "metrics": {"glucose": NaN}}]}'
+    res_nan = c.post("/ai/anomalies", content=nan_body, headers=headers)
+    assert res_nan.status_code == 422
+
+    inf_body = '{"visits": [{"date": "2026-01-01", "metrics": {"glucose": Infinity}}]}'
+    res_inf = c.post("/ai/anomalies", content=inf_body, headers=headers)
+    assert res_inf.status_code == 422
+
+    too_many = {"visits": [{"date": "2026-01-01", "metrics": {"hr": 72.0}}] * 501}
+    res_len = c.post("/ai/anomalies", json=too_many, headers={"X-CSRF-Token": c.cookies.get("csrf_token")})
+    assert res_len.status_code == 422
+
+def test_p8_t07_doctor_scans_png_jpeg_and_emergency_records():
+    import struct
+    import zlib
+    patient = create_patient_session(name="Image Scan Patient", email_prefix="p8_img_pat")
+    doctor = create_doctor_session(name="Dr. Image Analyst", email_prefix="p8_img_doc")
+
+    rec_png = str(uuid.uuid4())
+    raw_key_png, _ = upload_encrypted_record_for_patient(patient, rec_png)
+    assert approve_doctor_access(patient, doctor, rec_png, raw_key_png, timedelta(minutes=60)).status_code == 200
+
+    text_payload = b"ClinicalNote\x00CHIEF COMPLAINT: Chest tightness. VITALS: BP 142/92 mmHg, HR 88 bpm."
+    text_crc = struct.pack(">I", zlib.crc32(b"tEXt" + text_payload) & 0xFFFFFFFF)
+    text_chunk = struct.pack(">I", len(text_payload)) + b"tEXt" + text_payload + text_crc
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n"
+        b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
+        + text_chunk
+        + b"\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4"
+        b"\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    png_res = doctor["client"].post(
+        "/ai/summarize",
+        data={"record_id": rec_png, "force_fallback": "true"},
+        files={"file": ("panel.png", png_bytes, "image/png")},
+        headers=doctor["headers"]
+    )
+    assert png_res.status_code == 200, png_res.text
+    png_body = png_res.json()
+    assert png_body["record_id"] == rec_png
+    assert any("Chest tightness" in b or "142/92" in b for b in png_body["summary"])
+
+    rec_jpg = str(uuid.uuid4())
+    upload_encrypted_record_for_patient(patient, rec_jpg)
+    db = get_database()
+    db.emergency_grants.insert_one({
+        "record_id": rec_jpg,
+        "doctor_id": doctor["user_id"],
+        "patient_id": patient["user_id"],
+        "scope": "patient_full",
+        "nullifier": f"em_scan_{uuid.uuid4().hex}",
+        "active": True,
+        "granted_at": int(datetime.now(timezone.utc).timestamp()),
+        "expires_at": int(datetime.now(timezone.utc).timestamp()) + 3600
+    })
+
+    jpg_bytes = (
+        b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x01\x00H\x00H\x00\x00"
+        b"\xff\xda\x00\x08\x01\x01\x00\x00?\x00\x7f\xff\xd9"
+    )
+    jpg_res = doctor["client"].post(
+        "/ai/summarize",
+        data={"record_id": rec_jpg, "force_fallback": "true"},
+        files={"file": ("scan.jpeg", jpg_bytes, "image/jpeg")},
+        headers=doctor["headers"]
+    )
+    assert jpg_res.status_code == 200, jpg_res.text
+    jpg_body = jpg_res.json()
+    assert jpg_body["record_id"] == rec_jpg
+    assert any("JPEG" in b for b in jpg_body["summary"])
+    assert "JFIF" not in " ".join(jpg_body["summary"])
+
+    logs = list(db.document_access_logs.find({"doctor_id": doctor["user_id"]}))
+    logged_ops = {(entry["record_id"], entry["operation"], entry["access_type"]) for entry in logs}
+    assert (rec_png, "ai_summarize", "standard") in logged_ops
+    assert (rec_jpg, "ai_summarize", "emergency") in logged_ops
+
+def test_p8_t08_scanned_image_pdf_and_png_ocr_extracts_lab_report_without_temp_files():
+    import pymupdf
+    patient = create_patient_session(name="OCR Lab Patient", email_prefix="p8_ocr_pat")
+    doctor = create_doctor_session(name="Dr. OCR Clinician", email_prefix="p8_ocr_doc")
+    rec_id = str(uuid.uuid4())
+    raw_key, _ = upload_encrypted_record_for_patient(patient, rec_id)
+    assert approve_doctor_access(patient, doctor, rec_id, raw_key, timedelta(minutes=60)).status_code == 200
+
+    src_doc = pymupdf.open()
+    src_page = src_doc.new_page()
+    src_page.insert_text(
+        (48, 64),
+        (
+            "LABORATORY REPORT\n"
+            "Name: Mrs. Indumati Hunsigi\n"
+            "Reported on: 06/06/2020\n"
+            "HEMOGLOBIN 11.5 g/dl 11.0-16.0\n"
+            "RANDOM BLOOD SUGAR (RBS) 249 mg/dl 70-140\n"
+            "HBA1C 7.7 % non-diabetics<6.0\n"
+            "SERUM CREATININE 1.0 mg/dl 0.4-1.4\n"
+        ),
+        fontsize=14
+    )
+    png_bytes = src_page.get_pixmap(dpi=150, alpha=False).tobytes("png")
+    scanned_doc = pymupdf.open()
+    scanned_page = scanned_doc.new_page()
+    scanned_page.insert_image(scanned_page.rect, stream=png_bytes)
+    scanned_pdf_bytes = scanned_doc.tobytes()
+
+    created_temp_files = []
+    orig_spooled = tempfile.SpooledTemporaryFile
+    orig_named = tempfile.NamedTemporaryFile
+
+    def track_spooled(*args, **kwargs):
+        created_temp_files.append("SpooledTemporaryFile")
+        return orig_spooled(*args, **kwargs)
+
+    def track_named(*args, **kwargs):
+        created_temp_files.append("NamedTemporaryFile")
+        return orig_named(*args, **kwargs)
+
+    tempfile.SpooledTemporaryFile = track_spooled
+    tempfile.NamedTemporaryFile = track_named
+    try:
+        pdf_res = doctor["client"].post(
+            "/ai/summarize",
+            data={"record_id": rec_id, "force_fallback": "true"},
+            files={"file": ("scanned_lab_report.pdf", scanned_pdf_bytes, "application/pdf")},
+            headers=doctor["headers"]
+        )
+        png_res = doctor["client"].post(
+            "/ai/summarize",
+            data={"record_id": rec_id, "force_fallback": "true"},
+            files={"file": ("scanned_lab_report.png", png_bytes, "image/png")},
+            headers=doctor["headers"]
+        )
+    finally:
+        tempfile.SpooledTemporaryFile = orig_spooled
+        tempfile.NamedTemporaryFile = orig_named
+
+    assert created_temp_files == []
+    assert pdf_res.status_code == 200, pdf_res.text
+    assert png_res.status_code == 200, png_res.text
+
+    for body in (pdf_res.json(), png_res.json()):
+        summary_text = " ".join(body["summary"])
+        assert "249" in summary_text
+        assert "7.7" in summary_text or "11.5" in summary_text
+        assert "Patient record processed under ephemeral privacy boundary." not in summary_text
+        assert body["visits"], f"Expected extracted glucose visit in {body}"
+        assert body["visits"][0]["date"] == "2020-06-06"
+        assert body["visits"][0]["metrics"]["glucose"] == 249.0
+
+def test_p8_t09_vitals_extraction_flexible_formats_and_lab_biomarkers():
+    import pymupdf
+    from app.services.ai_service import extract_vitals_from_text, analyze_longitudinal_vitals
+
+    sample_text = (
+        "CLINICAL PROGRESS NOTE\n"
+        "Visit Date: 18 Jun 2020\n"
+        "HR - 88 bpm\n"
+        "B.P. = 138/86\n"
+        "SpO2: 97\n"
+        "Temp: 100.4 F\n"
+        "RR - 22 /min\n"
+        "Glycosylated Hemoglobin (HbA1c) 7.4 %\n"
+        "Hemoglobin: 12.8 g/dL\n"
+        "Serum Creatinine: 1.4 mg/dL\n"
+        "Total Cholesterol: 224 mg/dL\n"
+    )
+    visits = extract_vitals_from_text(sample_text)
+    assert len(visits) == 1
+    assert visits[0]["date"] == "2020-06-18"
+    metrics = visits[0]["metrics"]
+    assert metrics["heart_rate"] == 88.0
+    assert metrics["systolic_bp"] == 138.0
+    assert metrics["diastolic_bp"] == 86.0
+    assert metrics["spo2"] == 97.0
+    assert metrics["temperature"] == 38.0
+    assert metrics["respiratory_rate"] == 22.0
+    assert metrics["hba1c"] == 7.4
+    assert metrics["hemoglobin"] == 12.8
+    assert metrics["creatinine"] == 1.4
+    assert metrics["cholesterol"] == 224.0
+
+    hba1c_only_visits = extract_vitals_from_text("Date: 2020-07-01\nGlycosylated Hemoglobin (HbA1c): 8.1 %\n")
+    assert len(hba1c_only_visits) == 1
+    assert hba1c_only_visits[0]["metrics"]["hba1c"] == 8.1
+    assert "hemoglobin" not in hba1c_only_visits[0]["metrics"]
+
+    analysis = analyze_longitudinal_vitals("rec-biomarkers", [
+        {"date": "2020-05-01", "metrics": {"hba1c": 6.4, "creatinine": 0.9}},
+        {"date": "2020-06-18", "metrics": {"hba1c": 7.4, "creatinine": 1.4}}
+    ])
+    assert "hba1c" in analysis["metrics"]
+    assert "creatinine" in analysis["metrics"]
+    assert analysis["metrics"]["hba1c"]["slope"] == 1.0
+
+    mixed_doc = pymupdf.open()
+    page1 = mixed_doc.new_page()
+    page1.insert_text((48, 64), "HEADER", fontsize=14)
+    img_src = pymupdf.open()
+    img_page = img_src.new_page()
+    img_page.insert_text((48, 64), "Date: 06/18/2020\nSpO2: 96\nHemoglobin 13.2 g/dL\n", fontsize=14)
+    page2 = mixed_doc.new_page()
+    page2.insert_image(page2.rect, stream=img_page.get_pixmap(dpi=150, alpha=False).tobytes("png"))
+    mixed_text = extract_text_from_stream(mixed_doc.tobytes(), "application/pdf")
+    mixed_visits = extract_vitals_from_text(mixed_text)
+    assert len(mixed_visits) == 1
+    assert mixed_visits[0]["date"] == "2020-06-18"
+    assert mixed_visits[0]["metrics"]["spo2"] == 96.0
+    assert mixed_visits[0]["metrics"]["hemoglobin"] == 13.2

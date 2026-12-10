@@ -26,27 +26,27 @@ The platform enforces nine foundational invariants across all architectural laye
 
 MedChain integrates five cooperating systems:
 
-1. **Frontend Client (React 18 + Vite + Tailwind CSS):**
-   - Implements Clinical SaaS v2 design system adhering to WCAG AA contrast guidelines.
+1. **Frontend Client (React 18 + Vite 5 + Custom Clinical SaaS v2 CSS):**
+   - Implements a custom Clinical SaaS v2 CSS design-token system (`index.css`, `config/theme.js`) adhering to WCAG AA contrast guidelines without heavy third-party UI frameworks.
    - Executes Web Crypto AES-256-GCM encryption with UTF-8 `record_id` as Additional Authenticated Data (AAD).
    - Manages client-side IndexedDB key vault (`medchain_vault`) and passphrase-derived encrypted vault backups (`.medchain-vault.json` using PBKDF2 with 310,000 iterations).
    - Generates client-side QR codes for frictionless record sharing.
-   - Executes client-side Groth16 ZKP proving via SnarkJS for emergency triage break-glass.
+   - Lazy-loads SnarkJS on demand for client-side Groth16 ZKP proving during emergency triage break-glass.
 
-2. **FastAPI Backend (Python 3.10):**
-   - Enforces stateless double-submit CSRF tokens and HttpOnly SameSite=Strict session cookies.
-   - Validates file headers, magic bytes, and PDF structures against active code execution vectors before client encryption.
+2. **FastAPI Backend (Python 3.10+ / 3.11+ Recommended):**
+   - Enforces stateless double-submit CSRF tokens bound to JWT claims and HttpOnly SameSite=Strict session cookies.
+   - Accepts strictly encrypted JSON record packages on `/records/upload` (rejecting plaintext/multipart payloads) and enforces zero server-side plaintext persistence.
    - Validates encrypted package structure, canonical JSON formatting, and Shannon entropy thresholds (≥ 7.0 bits/byte).
    - Connects to local or Pinata IPFS nodes and relays transactions to the Ethereum smart contract.
    - Validates BN254 Groth16 zero-knowledge proofs with coordinate subgroup and point-at-infinity verification.
 
 3. **Decentralized Storage (IPFS):**
    - Stores versioned, canonical JSON ciphertext packages referenced by SHA-256 multihash CIDs.
-   - Includes automatic local content-addressed fallback when external IPFS gateways are unreachable.
+   - Supports local content-addressed fallback in development (`ALLOW_LOCAL_IPFS_FALLBACK=true`), and fails explicitly with HTTP `503` in production when Pinata is unavailable or unconfigured (`ALLOW_LOCAL_IPFS_FALLBACK=false`).
 
 4. **Blockchain Layer (Ethereum / Hardhat / Solidity 0.8.24):**
-   - `MedChainLedger.sol`: Relayer-authorized immutable audit ledger tracking record hashes, access grants, revocations, and emergency access logs.
-   - `MedChainEmergencyVerifier.sol`: Generated Groth16 BN254 pairing verifier contract for on-chain emergency proof verification.
+   - `MedChainLedger.sol`: Deployed relayer-authorized immutable audit ledger tracking record hashes, access grants (`grantExpiries`), revocations, and isolated break-glass emergency expiries (`emergencyExpiries`).
+   - `MedChainEmergencyVerifier.sol`: Generated Groth16 BN254 pairing verifier contract retained strictly as an offline/reference verifier tested in Hardhat (`MedChainEmergencyVerifier.test.js`); not deployed or called during runtime break-glass requests, which verify off-chain via `snarkjs` + `py_ecc`.
 
 5. **Zero-Knowledge Emergency Gateway (Circom 2.2.3 + Groth16):**
    - Depth-8 Poseidon Merkle membership circuit (`emergency_triage.circom`) proving medical staff membership without disclosing individual clinician identity.
@@ -64,19 +64,17 @@ MedChain integrates five cooperating systems:
 │       └── synthetic_vitals.json
 ├── backend/
 │   ├── app/
-│   │   ├── core/
-│   │   │   ├── config.py
-│   │   │   ├── database.py
-│   │   │   └── security.py
+│   │   ├── config.py
+│   │   ├── database.py
 │   │   ├── models/
-│   │   ├── routers/
+│   │   ├── routes/
 │   │   │   ├── access.py
 │   │   │   ├── ai.py
 │   │   │   ├── auth.py
 │   │   │   ├── health.py
 │   │   │   ├── records.py
+│   │   │   ├── users.py
 │   │   │   └── zkp.py
-│   │   ├── schemas/
 │   │   ├── services/
 │   │   │   ├── ai_service.py
 │   │   │   ├── blockchain_service.py
@@ -84,9 +82,14 @@ MedChain integrates five cooperating systems:
 │   │   │   ├── ipfs_service.py
 │   │   │   ├── record_service.py
 │   │   │   └── zkp_service.py
+│   │   ├── utils/
+│   │   │   ├── file_validation.py
+│   │   │   ├── logging_utils.py
+│   │   │   └── security.py
 │   │   └── main.py
 │   ├── tests/
-│   └── requirements.txt
+│   ├── requirements.txt
+│   └── requirements-ai.txt
 ├── benchmarks/
 │   ├── results/
 │   │   ├── metrics.csv
@@ -127,7 +130,7 @@ MedChain integrates five cooperating systems:
 ## 4. Getting Started
 
 ### Prerequisites
-- Python 3.10 or higher
+- Python 3.11 or higher recommended (3.10 supported)
 - Node.js 18 or higher (LTS recommended)
 - MongoDB Community Server (port 27017)
 - Git
@@ -149,17 +152,17 @@ pip install -r requirements.txt
 cd ..
 ```
 
-Configure `backend/.env` (a template is provided in `backend/.env.example` and the root `.env.example`) with local development credentials:
+Configure `.env` (a template is provided in `.env.example`) with local development configuration:
 
 ```dotenv
-MONGODB_URI=mongodb://127.0.0.1:27017
-DATABASE_NAME=medchain_db
-JWT_SECRET=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
-CSRF_SECRET=abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789
+MONGO_URI=mongodb://127.0.0.1:27017
+MONGO_DB_NAME=medchain
+JWT_SECRET_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 ENVIRONMENT=development
 COOKIE_SECURE=false
 ALLOW_INMEMORY_DB_FALLBACK=true
-BLOCKCHAIN_RPC_URL=http://127.0.0.1:8545
+ALLOW_LOCAL_IPFS_FALLBACK=true
+WEB3_PROVIDER_URI=http://127.0.0.1:8545
 RELAYER_PRIVATE_KEY=0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80
 LEDGER_CONTRACT_ADDRESS=0x5FbDB2315678afecb367f032d93F642f64180aa3
 ```
@@ -178,7 +181,20 @@ cd ..
 
 ---
 
-### Step 2: Running the Services
+### Option B: Docker Compose Full-Stack Deployment (Recommended for Production)
+Uses Python `3.11-slim` (resolving all runtime dependencies including `dnspython>=2.9.2` and `filelock>=4.2.1`), Nginx static hosting with security headers, and persistent MongoDB 8.0 storage:
+
+```powershell
+docker compose up -d --build
+# Optional local Hardhat blockchain node:
+docker compose --profile blockchain up -d --build
+```
+
+Note: In production (`ENVIRONMENT=production`, `COOKIE_SECURE=true`), set a strong `JWT_SECRET_KEY` and serve behind TLS/HTTPS. For local HTTP testing with Compose, set `ENVIRONMENT=development` and `COOKIE_SECURE=false` in `.env`.
+
+---
+
+### Step 2: Running the Services (Local Development)
 
 Start the four primary runtime services:
 
@@ -221,14 +237,14 @@ The application will be accessible at `http://localhost:5173`.
 
 MedChain features automated test suites covering backend functionality, smart contracts, browser Web Crypto execution, and system integration.
 
-### Backend Pytest Suite (91 Tests)
-Runs unit, integration, and security tests spanning all phases:
+### Backend Pytest Suite (137 Tests)
+Runs unit, integration, and security tests spanning all phases (with Hardhat tests running live when local node `8545` is active):
 
 ```powershell
-backend\venv\Scripts\pytest.exe backend\tests -v
+python -m pytest backend\tests -v
 ```
 
-### Smart Contract Suite (14 Tests)
+### Smart Contract Suite (15 Tests)
 Runs contract tests against local Hardhat network:
 
 ```powershell
